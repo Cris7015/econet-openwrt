@@ -1,0 +1,186 @@
+From f8db7e6283af0b2ec6d0a1040101be1b7975d255 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 15:10:44 +0100
+Subject: [PATCH] libomci-apply: report whether the hardware runs a qdisc
+
+The kernel accepts an ets that the driver does not take: sch_ets ignores
+the result of the driver and runs the qdisc in software. The dump tells the
+two cases by TCA_HW_OFFLOAD only, and the library ignored that attribute.
+
+Report it as offloaded of struct oa_qdisc_seen. The field takes a padding
+byte, so the layout of the structure stays.
+
+The new test hands a message to the parser, because no device of an
+unprivileged network namespace offloads an ets.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ libomci-apply/CMakeLists.txt                |  3 ++
+ libomci-apply/README.md                     |  3 +-
+ libomci-apply/include/libomci-apply/apply.h |  2 +
+ libomci-apply/tc.c                          |  6 ++-
+ libomci-apply/test/test_netns.c             |  1 +
+ libomci-apply/test/test_qdisc.c             | 60 +++++++++++++++++++++
+ 6 files changed, 73 insertions(+), 2 deletions(-)
+ create mode 100644 libomci-apply/test/test_qdisc.c
+
+diff --git a/libomci-apply/CMakeLists.txt b/libomci-apply/CMakeLists.txt
+index 66eed83..c25b0a5 100644
+--- a/libomci-apply/CMakeLists.txt
++++ b/libomci-apply/CMakeLists.txt
+@@ -51,6 +51,9 @@ if(OA_HOST)
+ 	add_executable(test-tc test/test_tc.c)
+ 	target_link_libraries(test-tc omci-apply ${PON_LIBRARY} ${NL_LIBRARY})
+ 	add_test(NAME tc COMMAND test-tc)
++	add_executable(test-qdisc test/test_qdisc.c)
++	target_link_libraries(test-qdisc ${PON_LIBRARY} ${NL_LIBRARY})
++	add_test(NAME qdisc COMMAND test-qdisc)
+ 	add_executable(test-netns test/test_netns.c)
+ 	target_link_libraries(test-netns omci-apply ${PON_LIBRARY} ${NL_LIBRARY})
+ 	add_test(NAME netns COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/test/netns.sh
+diff --git a/libomci-apply/README.md b/libomci-apply/README.md
+index b328ea7..3718b75 100644
+--- a/libomci-apply/README.md
++++ b/libomci-apply/README.md
+@@ -48,7 +48,8 @@ The library has no reconciler, so these are the caller's to keep.
+    drops every frame.
+ 3. **Send the `ets` again after a `tcont-set`.** The offload belongs to
+    the T-CONT object. A T-CONT that was deleted and created again has
+-   lost it, and the qdisc dump does not show that.
++   lost it. The kernel also accepts an `ets` that the driver refuses. The
++   dump shows both in `offloaded` of `struct oa_qdisc_seen`.
+ 4. **Delete a stale filter first.** Two filters at one chain and
+    priority both classify, and a replace with another handle there
+    answers `-EEXIST`.
+diff --git a/libomci-apply/include/libomci-apply/apply.h b/libomci-apply/include/libomci-apply/apply.h
+index a8d0ac5..e87116b 100644
+--- a/libomci-apply/include/libomci-apply/apply.h
++++ b/libomci-apply/include/libomci-apply/apply.h
+@@ -233,6 +233,7 @@ struct oa_filter {
+  * @ets: the qdisc is an ets with options
+  * @nbands: the number of bands of an ets
+  * @nstrict: the number of strict priority bands of an ets
++ * @offloaded: the hardware runs the qdisc
+  * @quanta: the quantum of each band from @nstrict up of an ets
+  * @priomap: the band of each skb priority of an ets
+  */
+@@ -242,6 +243,7 @@ struct oa_qdisc_seen {
+ 	bool ets;
+ 	uint8_t nbands;
+ 	uint8_t nstrict;
++	bool offloaded;
+ 	uint32_t quanta[OA_BANDS];
+ 	uint8_t priomap[OA_PRIOMAP];
+ };
+diff --git a/libomci-apply/tc.c b/libomci-apply/tc.c
+index 0666784..a22a3a6 100644
+--- a/libomci-apply/tc.c
++++ b/libomci-apply/tc.c
+@@ -55,6 +55,7 @@ static const uint8_t zero_mac[6];
+ static const struct nla_policy tca_policy[TCA_MAX + 1] = {
+ 	[TCA_KIND] = LA_POLICY_STRING,
+ 	[TCA_OPTIONS] = LA_POLICY_NESTED,
++	[TCA_HW_OFFLOAD] = LA_POLICY_U8,
+ 	[TCA_CHAIN] = LA_POLICY_U32,
+ };
+ 
+@@ -251,7 +252,8 @@ int oa_tc_clsact_del(struct pon_nl *rtnl, unsigned int ifindex)
+  * moment. Send it again after every tcont-set of that index: a T-CONT
+  * that was deleted and created again has lost it, while the qdisc still
+  * reads as present. An ets on an index without a T-CONT is accepted and
+- * offloaded nowhere.
++ * offloaded nowhere. The kernel also accepts an ets that the driver refuses.
++ * The dump tells these cases by @offloaded of struct oa_qdisc_seen.
+  *
+  * Return: 0, or a negative errno.
+  */
+@@ -1110,6 +1112,8 @@ static int qdisc_show(struct nl_msg *msg, void *arg)
+ 	memset(qdisc, 0, sizeof(*qdisc));
+ 	qdisc->tcont_index = tcont_index;
+ 	qdisc->handle = tcm->tcm_handle;
++	qdisc->offloaded = tb[TCA_HW_OFFLOAD] &&
++			   nla_get_u8(tb[TCA_HW_OFFLOAD]);
+ 	if (!strcmp(kind, "ets") && tb[TCA_OPTIONS])
+ 		ets_parse(tb[TCA_OPTIONS], qdisc);
+ 	return NL_OK;
+diff --git a/libomci-apply/test/test_netns.c b/libomci-apply/test/test_netns.c
+index 4de3e1f..b02cac6 100644
+--- a/libomci-apply/test/test_netns.c
++++ b/libomci-apply/test/test_netns.c
+@@ -168,6 +168,7 @@ static void netns_qdisc_test(void)
+ 		return;
+ 	CHECK_EQ(seen->nbands, OA_BANDS);
+ 	CHECK_EQ(seen->nstrict, 2);
++	CHECK(!seen->offloaded);
+ 	CHECK_EQ(seen->quanta[7], 1514 * 8);
+ 	CHECK(!memcmp(seen->priomap, ets.priomap, sizeof(ets.priomap)));
+ }
+diff --git a/libomci-apply/test/test_qdisc.c b/libomci-apply/test/test_qdisc.c
+new file mode 100644
+index 0000000..f4ecb09
+--- /dev/null
++++ b/libomci-apply/test/test_qdisc.c
+@@ -0,0 +1,60 @@
++// SPDX-License-Identifier: LGPL-2.1-only
++/* Copyright (C) 2026 John Crispin <john@phrozen.org> */
++#include "../tc.c"
++#include "test.h"
++
++#define T_IFINDEX	7
++#define T_TCONT		1
++
++static struct oa_tc_observed observed;
++
++static void t_qdisc_show(bool reported, uint8_t offload)
++{
++	struct qdisc_dump dump = {
++		.observed = &observed,
++		.ifindex = T_IFINDEX,
++	};
++	struct tcmsg tcm = {
++		.tcm_ifindex = T_IFINDEX,
++		.tcm_parent = TC_H_MAKE(OA_TC_MQ_HANDLE, T_TCONT + 1),
++	};
++	struct nl_msg *msg = nlmsg_alloc_simple(RTM_NEWQDISC, 0);
++	struct nlattr *opts;
++
++	memset(&observed, 0, sizeof(observed));
++	CHECK(msg);
++	if (!msg)
++		return;
++	CHECK_EQ(nlmsg_append(msg, &tcm, sizeof(tcm), 0), 0);
++	CHECK_EQ(nla_put_string(msg, TCA_KIND, "ets"), 0);
++	if (reported)
++		CHECK_EQ(nla_put_u8(msg, TCA_HW_OFFLOAD, offload), 0);
++	opts = nla_nest_start(msg, TCA_OPTIONS);
++	CHECK_EQ(nla_put_u8(msg, TCA_ETS_NBANDS, OA_BANDS), 0);
++	nla_nest_end(msg, opts);
++	CHECK_EQ(qdisc_show(msg, &dump), NL_OK);
++	nlmsg_free(msg);
++}
++
++static void qdisc_offloaded_test(void)
++{
++	t_qdisc_show(true, 1);
++	CHECK_EQ(observed.n_qdiscs, 1);
++	CHECK(observed.qdiscs[0].ets);
++	CHECK_EQ(observed.qdiscs[0].tcont_index, T_TCONT);
++	CHECK(observed.qdiscs[0].offloaded);
++
++	t_qdisc_show(true, 0);
++	CHECK(observed.qdiscs[0].ets);
++	CHECK(!observed.qdiscs[0].offloaded);
++
++	t_qdisc_show(false, 0);
++	CHECK(observed.qdiscs[0].ets);
++	CHECK(!observed.qdiscs[0].offloaded);
++}
++
++int main(void)
++{
++	qdisc_offloaded_test();
++	return t_report("test-qdisc");
++}
+-- 
+2.34.1
+
