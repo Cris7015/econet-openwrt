@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 07:52:55 +0100
+Subject: [PATCH] pon-tool: add a command to block the offload of a device
+
+The kernel can keep every flow of a device in software with the request
+offload-block-set, and libpon has pon_dev_offload_block_set(). Only omcid
+calls it, so a board test cannot set the block unless the OLT locks the
+service.
+
+Add pon dev offload-block <dev-id>. The block belongs to the socket that set
+it and ends when that socket closes, so the command keeps running while the
+block stands. SIGINT or SIGTERM makes it send the request that ends the block,
+which the kernel reports with dev-change-ntf. Any other end of the process
+closes the socket, and the kernel ends the block without a notification.
+
+The help text grew, so the output buffer of the test grows with it.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ pon-tool/pon.c           | 31 +++++++++++++++++++++++-
+ pon-tool/test/test_pon.c | 52 +++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 81 insertions(+), 2 deletions(-)
+
+diff --git a/pon-tool/pon.c b/pon-tool/pon.c
+index f5f3c70..626ccc0 100644
+--- a/pon-tool/pon.c
++++ b/pon-tool/pon.c
+@@ -2,6 +2,7 @@
+ /* Copyright (C) 2026 John Crispin <john@phrozen.org> */
+ #include <errno.h>
+ #include <poll.h>
++#include <signal.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -1140,8 +1141,31 @@ err_bad_value:
+ 	return -EINVAL;
+ }
+ 
++static int dev_offload_block_cmd(int argc, char **argv)
++{
++	uint32_t dev_id;
++	sigset_t stop;
++	int err, sig;
++
++	if (argc != 3)
++		return args_refuse("dev offload-block");
++	if (number_get(argv[2], UINT32_MAX, &dev_id))
++		return -EINVAL;
++
++	sigemptyset(&stop);
++	sigaddset(&stop, SIGINT);
++	sigaddset(&stop, SIGTERM);
++	sigprocmask(SIG_BLOCK, &stop, NULL);
++
++	err = report(pon_dev_offload_block_set(&pon, dev_id, true));
++	if (err)
++		return err;
++	sigwait(&stop, &sig);
++	return report(pon_dev_offload_block_set(&pon, dev_id, false));
++}
++
+ /**
+- * dev_cmd - pon dev [dev-id], pon dev set ...
++ * dev_cmd - pon dev [dev-id], pon dev set ..., pon dev offload-block ...
+  * @argc: the number of arguments from "dev"
+  * @argv: the arguments from "dev"
+  *
+@@ -1157,6 +1181,8 @@ static int dev_cmd(int argc, char **argv)
+ 
+ 	if (argc > 1 && !strcmp(argv[1], "set"))
+ 		return dev_set_cmd(argc, argv);
++	if (argc > 1 && !strcmp(argv[1], "offload-block"))
++		return dev_offload_block_cmd(argc, argv);
+ 	if (argc > 2)
+ 		return args_refuse(argv[0]);
+ 	if (argc == 2 && number_get(argv[1], UINT32_MAX, &dev_id))
+@@ -1907,6 +1933,9 @@ static void usage_print(FILE *to)
+ 		"       pon dev set <dev-id> <key> <value> ...\n"
+ 		"                   mode, serial, regid, password, enable,\n"
+ 		"                   disabled 1\n"
++		"       pon dev offload-block <dev-id>\n"
++		"                   keep every flow in software until SIGINT\n"
++		"                   or SIGTERM\n"
+ 		"       pon -j <command>, JSON for every command but omci\n"
+ 		"       pon help | -h | --help\n");
+ }
+diff --git a/pon-tool/test/test_pon.c b/pon-tool/test/test_pon.c
+index 11b23ab..33d8d29 100644
+--- a/pon-tool/test/test_pon.c
++++ b/pon-tool/test/test_pon.c
+@@ -10,7 +10,7 @@
+ #include "fake.h"
+ 
+ #define T_FAMILY	0x7000
+-#define T_OUT_MAX	4096
++#define T_OUT_MAX	8192
+ #define T_ARGS(...)	(sizeof((char *[]){ __VA_ARGS__ }) / sizeof(char *)), \
+ 			((char *[]){ __VA_ARGS__ })
+ 
+@@ -225,6 +225,55 @@ static void pon_dev_set_password_test(void)
+ 				 "3031323334353637383930")));
+ }
+ 
++static void t_offload_block_request(uint8_t on)
++{
++	struct nlattr *tb[PON_A_DEV_MAX + 1] = { 0 };
++
++	CHECK_EQ(t_fake_request(&fake, tb, PON_A_DEV_MAX),
++		 PON_CMD_OFFLOAD_BLOCK_SET);
++	CHECK(tb[PON_A_DEV_ID] && nla_get_u32(tb[PON_A_DEV_ID]) == 1);
++	CHECK(tb[PON_A_DEV_OFFLOAD_BLOCK] &&
++	      nla_get_u8(tb[PON_A_DEV_OFFLOAD_BLOCK]) == on);
++}
++
++static void pon_dev_offload_block_test(void)
++{
++	static const int stop_signals[] = { SIGINT, SIGTERM };
++	sigset_t before, stop;
++	unsigned int i;
++
++	sigemptyset(&stop);
++	sigaddset(&stop, SIGINT);
++	sigaddset(&stop, SIGTERM);
++	sigprocmask(SIG_BLOCK, &stop, &before);
++
++	for (i = 0; i < 2; i++) {
++		t_fake_ack(&fake, 0, NULL);
++		fake.client->s_seq_next++;
++		t_fake_ack(&fake, 0, NULL);
++		fake.client->s_seq_next--;
++		raise(stop_signals[i]);
++		CHECK_EQ(dev_cmd(T_ARGS("dev", "offload-block", "1")), 0);
++		t_offload_block_request(1);
++		t_offload_block_request(0);
++	}
++
++	t_fake_ack(&fake, -EBUSY, "another socket blocks the offload");
++	t_err_start();
++	CHECK_EQ(dev_cmd(T_ARGS("dev", "offload-block", "1")), ERR_REPORTED);
++	CHECK_STR(t_out_end(), "error: another socket blocks the offload\n");
++	t_offload_block_request(1);
++	CHECK_EQ(t_fake_drain(&fake), 0);
++	sigprocmask(SIG_SETMASK, &before, NULL);
++
++	t_fake_ack(&fake, 0, NULL);
++	t_refused(dev_cmd(T_ARGS("dev", "offload-block")));
++	t_fake_ack(&fake, 0, NULL);
++	t_refused(dev_cmd(T_ARGS("dev", "offload-block", "1", "0")));
++	t_fake_ack(&fake, 0, NULL);
++	t_refused(dev_cmd(T_ARGS("dev", "offload-block", "1x")));
++}
++
+ /**
+  * t_seed_reply - queue the two dumps of the start of pon monitor
+  * @alarms: the alarm bitmap of device 1
+@@ -843,6 +892,7 @@ int main(void)
+ 	pon_numbers_test();
+ 	pon_arguments_test();
+ 	pon_dev_set_password_test();
++	pon_dev_offload_block_test();
+ 	pon_dev_test();
+ 	pon_monitor_ploam_test();
+ 	pon_monitor_alarm_test();

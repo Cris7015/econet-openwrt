@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 09:34:53 +0100
+Subject: [PATCH] pon-tool: print the pushed tag of a GEM port
+
+The kernel holds the tag that the offload adds to an untagged upstream frame
+of a GEM port. Print its VLAN ID, TPID and priority.
+
+struct pon_gem of libpon grows, so the tool must be built again with it.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ pon-tool/pon.c           | 13 +++++++++++++
+ pon-tool/test/test_pon.c | 10 ++++++++--
+ 2 files changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/pon-tool/pon.c b/pon-tool/pon.c
+index 626ccc0..fcc0c04 100644
+--- a/pon-tool/pon.c
++++ b/pon-tool/pon.c
+@@ -496,6 +496,18 @@ static void gem_map_cb(void *arg, const struct pon_gem_map *map)
+ 	gem_map_print(map, NULL);
+ }
+ 
++static void push_print(const struct pon_gem *gem)
++{
++	char tpid[8];
++
++	if (!gem->push_set)
++		return;
++	snprintf(tpid, sizeof(tpid), "0x%04x", (uint16_t)gem->push_tpid);
++	field_u("push-vid", "push-vid", gem->push_vid);
++	field_s("push-tpid", "push-tpid", tpid);
++	field_u("push-pbit", "push-pbit", gem->push_pbit);
++}
++
+ /**
+  * gem_print - print one GEM port
+  * @gem: the port
+@@ -516,6 +528,7 @@ static void gem_print(const struct pon_gem *gem, const char *key)
+ 		field_u("queue", "queue", gem->queue);
+ 	if (gem->no_offload >= 0)
+ 		field_flag("no-offload", "no-offload", gem->no_offload);
++	push_print(gem);
+ 	if (gem->encrypted >= 0)
+ 		field_u("encrypted", "encrypted", gem->encrypted);
+ 	obj_end();
+diff --git a/pon-tool/test/test_pon.c b/pon-tool/test/test_pon.c
+index 0b622fe..9923e1c 100644
+--- a/pon-tool/test/test_pon.c
++++ b/pon-tool/test/test_pon.c
+@@ -597,6 +597,11 @@ static void t_gem_reply(int flags, bool flood)
+ 			    PON_GEM_KEY_RING_UNICAST_DOWNSTREAM);
+ 	nla_put_u32(msg, PON_A_GEM_QUEUE, 0);
+ 	nla_put_u32(msg, PON_A_GEM_NO_OFFLOAD, flood);
++	if (!flood) {
++		nla_put_u32(msg, PON_A_GEM_PUSH_VID, 60);
++		nla_put_u32(msg, PON_A_GEM_PUSH_TPID, 0x8100);
++		nla_put_u32(msg, PON_A_GEM_PUSH_PBIT, 5);
++	}
+ 	if (!flood)
+ 		nla_put_u32(msg, PON_A_GEM_ENCRYPTED, 1);
+ 	t_fake_send(&fake, pon.cmd.sock, msg);
+@@ -722,7 +727,8 @@ static void pon_text_test(void)
+ 	t_out_start();
+ 	CHECK_EQ(gems_cmd(T_ARGS("gems")), 0);
+ 	CHECK_STR(t_out_end(),
+-		  "dev 1 gem 2306 dir bidir tcont 2 key-ring unicast-downstream queue 0 encrypted 1\n"
++		  "dev 1 gem 2306 dir bidir tcont 2 key-ring unicast-downstream queue 0 "
++		  "push-vid 60 push-tpid 0x8100 push-pbit 5 encrypted 1\n"
+ 		  "dev 1 gem 4095 dir downstream key-ring none queue 0 no-offload\n");
+ 
+ 	t_map_reply(NLM_F_MULTI, 2306, 6, 0);
+@@ -826,7 +832,7 @@ static void pon_json_test(void)
+ 	t_out_start();
+ 	CHECK_EQ(gem_cmd(T_ARGS("gem")), 0);
+ 	CHECK_STR(t_out_end(),
+-		  "{\"gem\":[{\"dev_id\":1,\"id\":2306,\"dir\":\"bidir\",\"tcont_index\":2,\"key_ring\":\"unicast-downstream\",\"queue\":0,\"no_offload\":0,\"encrypted\":1},{\"dev_id\":1,\"id\":4095,\"dir\":\"downstream\",\"key_ring\":\"none\",\"queue\":0,\"no_offload\":1}]}\n");
++		  "{\"gem\":[{\"dev_id\":1,\"id\":2306,\"dir\":\"bidir\",\"tcont_index\":2,\"key_ring\":\"unicast-downstream\",\"queue\":0,\"no_offload\":0,\"push_vid\":60,\"push_tpid\":\"0x8100\",\"push_pbit\":5,\"encrypted\":1},{\"dev_id\":1,\"id\":4095,\"dir\":\"downstream\",\"key_ring\":\"none\",\"queue\":0,\"no_offload\":1}]}\n");
+ 
+ 	t_map_reply(NLM_F_MULTI, 2306, 6, 0);
+ 	t_map_reply(NLM_F_MULTI, 2308, 0, 9);

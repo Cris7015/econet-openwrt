@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 14:01:43 +0100
+Subject: [PATCH] pon-tool: name the gtc group of tc-stats
+
+pon tc-stats prints every group that the library names, so it prints the
+downstream frame errors of a G-PON device without a change. Add the group
+to the usage text and to the test.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ pon-tool/pon.c           |  2 +-
+ pon-tool/test/test_pon.c | 13 +++++++++----
+ 2 files changed, 10 insertions(+), 5 deletions(-)
+
+diff --git a/pon-tool/pon.c b/pon-tool/pon.c
+index bc96631..cdba316 100644
+--- a/pon-tool/pon.c
++++ b/pon-tool/pon.c
+@@ -1880,7 +1880,7 @@ static void usage_print(FILE *to)
+ 		"       pon tconts [dev-id index] | alarms [dev-id] | monitor\n"
+ 		"       pon omci listen <dev-id> | omci send <dev-id> <hex>\n"
+ 		"       pon stats [dev-id gem-id] | fec <dev-id> | omci-stats <dev-id>\n"
+-		"       pon tc-stats <dev-id> [xgtc | ploam-ds | ploam-us ...]\n"
++		"       pon tc-stats <dev-id> [xgtc | ploam-ds | ploam-us | gtc ...]\n"
+ 		"       pon tcont set <dev-id> <index> <alloc-id>\n"
+ 		"       pon tcont del <dev-id> <index>\n"
+ 		"       pon gem new <dev-id> <gem-id> <dir> [tcont N]\n"
+diff --git a/pon-tool/test/test_pon.c b/pon-tool/test/test_pon.c
+index b030286..5ce26e8 100644
+--- a/pon-tool/test/test_pon.c
++++ b/pon-tool/test/test_pon.c
+@@ -585,7 +585,7 @@ static void t_alarm_reply(int flags, uint32_t alarms)
+ }
+ 
+ /**
+- * t_tc_stats_reply - queue three counters of the TC layer of device 1
++ * t_tc_stats_reply - queue four counters of the TC layer of device 1
+  */
+ static void t_tc_stats_reply(void)
+ {
+@@ -601,6 +601,9 @@ static void t_tc_stats_reply(void)
+ 	nest = nla_nest_start(msg, PON_A_TC_STATS_PLOAM_US);
+ 	nla_put_u32(msg, PON_A_PLOAM_US_STATS_TX_SERIAL_NUMBER_ONU, 4);
+ 	nla_nest_end(msg, nest);
++	nest = nla_nest_start(msg, PON_A_TC_STATS_GTC);
++	nla_put_u32(msg, PON_A_GTC_STATS_BIP_ERRORS, 0);
++	nla_nest_end(msg, nest);
+ 	t_fake_send(&fake, pon.cmd.sock, msg);
+ }
+ 
+@@ -694,12 +697,14 @@ static void pon_text_test(void)
+ 	CHECK_STR(t_out_end(),
+ 		  "dev 1 tc ploam-ds rx-deactivate-onu-id 0\n"
+ 		  "dev 1 tc ploam-ds rx-assign-onu-id 4\n"
+-		  "dev 1 tc ploam-us tx-serial-number-onu 4\n");
++		  "dev 1 tc ploam-us tx-serial-number-onu 4\n"
++		  "dev 1 tc gtc bip-errors 0\n");
+ 
+ 	t_tc_stats_reply();
+ 	t_fake_ack(&fake, 0, NULL);
+ 	t_out_start();
+-	CHECK_EQ(tc_stats_cmd(T_ARGS("tc-stats", "1", "ploam-ds", "ploam-us")),
++	CHECK_EQ(tc_stats_cmd(T_ARGS("tc-stats", "1", "ploam-ds", "ploam-us",
++				     "gtc")),
+ 		 0);
+ 	t_out_end();
+ 	CHECK_EQ(tc_stats_cmd(T_ARGS("tc-stats", "1", "nonsense")), -EINVAL);
+@@ -785,7 +790,7 @@ static void pon_json_test(void)
+ 	t_out_start();
+ 	CHECK_EQ(tc_stats_cmd(T_ARGS("tc-stats", "1")), 0);
+ 	CHECK_STR(t_out_end(),
+-		  "{\"tc_stats\":[{\"dev_id\":1,\"ploam_ds\":{\"rx_deactivate_onu_id\":0,\"rx_assign_onu_id\":4},\"ploam_us\":{\"tx_serial_number_onu\":4}}]}\n");
++		  "{\"tc_stats\":[{\"dev_id\":1,\"ploam_ds\":{\"rx_deactivate_onu_id\":0,\"rx_assign_onu_id\":4},\"ploam_us\":{\"tx_serial_number_onu\":4},\"gtc\":{\"bip_errors\":0}}]}\n");
+ 
+ 	t_omci_stats_reply();
+ 	t_fake_ack(&fake, 0, NULL);
