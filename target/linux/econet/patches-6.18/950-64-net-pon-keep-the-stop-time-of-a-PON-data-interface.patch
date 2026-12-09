@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 08:30:00 +0100
+Subject: [PATCH] net: pon: keep the stop time of a PON data interface
+
+netif_tx_stop_queue() writes the time of the stop, and the network watchdog
+measures from there. The GEM and gem-mapper network devices have no queue
+and are not stopped, so they send while the ring of the conduit is short.
+A conduit driver then calls pon_conduit_tx_stop() for each of their frames
+and moves the time of the stop forward each time. A stall of the ring stays
+unseen while such a device sends more than one frame in each watchdog
+period.
+
+Stop only the queues that are not stopped yet.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ net/pon/pon_conduit.c   | 14 +++++++++++++-
+ net/pon/tests/conduit.c | 23 +++++++++++++++++++++++
+ 2 files changed, 36 insertions(+), 1 deletion(-)
+
+--- a/net/pon/pon_conduit.c
++++ b/net/pon/pon_conduit.c
+@@ -930,6 +930,18 @@ enum pon_rx_result pon_conduit_rx(struct
+ }
+ EXPORT_SYMBOL_GPL(pon_conduit_rx);
+ 
++static void pon_netdev_tx_stop(struct net_device *dev)
++{
++	struct netdev_queue *txq;
++	unsigned int i;
++
++	for (i = 0; i < dev->num_tx_queues; i++) {
++		txq = netdev_get_tx_queue(dev, i);
++		if (!netif_tx_queue_stopped(txq))
++			netif_tx_stop_queue(txq);
++	}
++}
++
+ /**
+  * pon_conduit_tx_stop() - hold the PON data interface back from a full conduit
+  * @conduit:	the Ethernet device whose transmit ring is short of descriptors
+@@ -952,7 +964,7 @@ void pon_conduit_tx_stop(struct net_devi
+ 	rcu_read_lock();
+ 	pdev = rcu_dereference(conduit->pon_dev);
+ 	if (pdev)
+-		netif_tx_stop_all_queues(pdev->main_netdev);
++		pon_netdev_tx_stop(pdev->main_netdev);
+ 	rcu_read_unlock();
+ }
+ EXPORT_SYMBOL_GPL(pon_conduit_tx_stop);
+--- a/net/pon/tests/conduit.c
++++ b/net/pon/tests/conduit.c
+@@ -367,6 +367,28 @@ static void pon_tx_flow_test(struct kuni
+ 	KUNIT_EXPECT_FALSE(test, netif_queue_stopped(ctx->netdev));
+ }
+ 
++static void pon_tx_flow_stop_time_test(struct kunit *test)
++{
++	unsigned long stopped = jiffies - HZ;
++	struct pon_test_ctx *ctx = test->priv;
++	struct netdev_queue *txq;
++
++	KUNIT_ASSERT_EQ(test, pon_test_conduit_register(test), 0);
++	pon_test_dev_open(test, ctx->netdev);
++	txq = netdev_get_tx_queue(ctx->netdev, 0);
++
++	t_tx_stop(ctx->conduit);
++	WRITE_ONCE(txq->trans_start, stopped);
++	t_tx_stop(ctx->conduit);
++	KUNIT_EXPECT_TRUE(test, netif_queue_stopped(ctx->netdev));
++	KUNIT_EXPECT_EQ(test, READ_ONCE(txq->trans_start), stopped);
++
++	t_tx_wake(ctx->conduit);
++	t_tx_stop(ctx->conduit);
++	KUNIT_EXPECT_NE(test, READ_ONCE(txq->trans_start), stopped);
++	t_tx_wake(ctx->conduit);
++}
++
+ static void pon_tx_flow_unpaired_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -2675,6 +2697,7 @@ static struct kunit_case pon_conduit_tes
+ 	KUNIT_CASE(pon_xmit_info_test),
+ 	KUNIT_CASE(pon_xmit_busy_test),
+ 	KUNIT_CASE(pon_tx_flow_test),
++	KUNIT_CASE(pon_tx_flow_stop_time_test),
+ 	KUNIT_CASE(pon_tx_flow_unpaired_test),
+ 	KUNIT_CASE(pon_pair_conduit_later_test),
+ 	KUNIT_CASE(pon_pair_pdev_later_test),

@@ -1,0 +1,318 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 09:09:41 +0100
+Subject: [PATCH] net: pon: match the qdisc of a T-CONT scheduler
+
+The core finds the T-CONT of an ETS qdisc from the minor number of the
+parent alone. Two sequences of tc commands then program the wrong state:
+
+- "tc qdisc replace" with a new handle creates the new qdisc before it
+  destroys the old one, so TC_ETS_REPLACE of the new one comes before
+  TC_ETS_DESTROY of the old one. The destroy takes the new scheduler off
+  the channel, and tc shows it as not offloaded.
+- An ets qdisc below another classful qdisc, for example below a band of
+  the ets qdisc of T-CONT 1, has a parent with a small minor number too. It
+  replaces the scheduler of an unrelated T-CONT.
+
+Keep the handle of the qdisc and answer a destroy and a stats request for
+that handle only, as mlxsw does. Offload a replace only below the mq at the
+root of the data interface.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/networking/pon.rst |   5 ++
+ net/pon/pon.h                    |   2 +
+ net/pon/pon_tc.c                 |  32 ++++++--
+ net/pon/tests/conduit.c          | 124 +++++++++++++++++++++++++++++--
+ 4 files changed, 151 insertions(+), 12 deletions(-)
+
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -435,6 +435,11 @@ deleted, when the T-CONT is deleted and
+ leaves the channel alone when the scheduler of another T-CONT sits there by
+ then.
+ 
++Only a direct child of the ``mq`` at the root is offloaded. An ``ets`` qdisc
++below another qdisc stays in software. The qdisc layer destroys a qdisc after
++it created the one that takes its place. So the core remembers the handle of
++the ``ets`` it offloads and ignores a destroy with another handle.
++
+ ``tc qdisc show`` marks the ``ets`` qdisc ``offloaded`` while the channel runs
+ it: not while it waits for an alloc-id or a conduit and not after the conduit
+ refused the last change. The conduit refuses a change that would lower the
+--- a/net/pon/pon.h
++++ b/net/pon/pon.h
+@@ -33,6 +33,7 @@ extern struct mutex pon_devs_lock;
+  *		   it off again
+  * @ets_channel: the conduit transmit channel @ets was last offloaded to,
+  *		 valid when @ets_offloaded
++ * @ets_handle:	the handle of the qdisc that @ets came from
+  *
+  * The scheduler tc last configured on the T-CONT's queue is kept, because
+  * the T-CONT can move to another alloc-id and so to another conduit channel.
+@@ -47,6 +48,7 @@ struct pon_tcont {
+ 	bool ets_refused;
+ 	bool ets_offloaded;
+ 	u8 ets_channel;
++	u32 ets_handle;
+ };
+ 
+ /**
+--- a/net/pon/pon_tc.c
++++ b/net/pon/pon_tc.c
+@@ -7,6 +7,7 @@
+ #include <net/pkt_cls.h>
+ #include <net/pkt_sched.h>
+ #include <net/pon.h>
++#include <net/sch_generic.h>
+ 
+ #include "pon.h"
+ 
+@@ -152,12 +153,21 @@ static int pon_tc_ets_stats(struct pon_d
+ 
+ 	tcont = pon_tcont_find(pdev, TC_H_MIN(opt->parent) - 1);
+ 	if (!tcont || !tcont->ets_set || !tcont->ets_offloaded ||
+-	    tcont->ets_pending || tcont->ets_refused)
++	    tcont->ets_pending || tcont->ets_refused ||
++	    tcont->ets_handle != opt->handle)
+ 		return -EOPNOTSUPP;
+ 
+ 	return 0;
+ }
+ 
++static bool pon_tc_parent_is_mq(struct pon_dev *pdev, u32 parent)
++{
++	const struct Qdisc *root = rtnl_dereference(pdev->main_netdev->qdisc);
++
++	return (root->flags & TCQ_F_MQROOT) &&
++	       TC_H_MAJ(root->handle) == TC_H_MAJ(parent);
++}
++
+ /**
+  * pon_tc_ets() - offload an ETS qdisc of the PON data interface
+  * @pdev:	PON device structure
+@@ -168,14 +178,15 @@ static int pon_tc_ets_stats(struct pon_d
+  * replace the conduit refuses keeps the configuration before it and whether
+  * that one waits for a channel. It marks the T-CONT refused. A destroy
+  * forgets it and takes it off the channel the core offloaded it to, which
+- * is not always the channel the T-CONT has now. A stats request is answered
+- * by pon_tc_ets_stats().
++ * is not always the channel the T-CONT has now, when the qdisc has the handle
++ * of the last replace. A stats request is answered by pon_tc_ets_stats().
+  *
+  * Context: Called with rtnl and @pdev->lock held.
+- * Return: 0, -EOPNOTSUPP for a qdisc at the root, a command other than
+- * replace, destroy and stats or a scheduler that is not offloaded, -ENOENT
+- * when no T-CONT has the index of a replace or a destroy, or what
+- * pon_tc_ets_offload() or pon_tc_tcont_unload() answered.
++ * Return: 0, -EOPNOTSUPP for a qdisc at the root, a replace under another
++ * qdisc than the mq at the root, a command other than replace, destroy and
++ * stats or a scheduler that is not offloaded, -ENOENT when no T-CONT has the
++ * index of a replace or a destroy, or what pon_tc_ets_offload() or
++ * pon_tc_tcont_unload() answered.
+  */
+ static int pon_tc_ets(struct pon_dev *pdev, struct tc_ets_qopt_offload *opt)
+ {
+@@ -197,12 +208,18 @@ static int pon_tc_ets(struct pon_dev *pd
+ 		return -ENOENT;
+ 
+ 	if (opt->command == TC_ETS_DESTROY) {
++		if (tcont->ets_handle != opt->handle)
++			return -EOPNOTSUPP;
++
+ 		tcont->ets_set = false;
+ 		tcont->ets_pending = false;
+ 		tcont->ets_refused = false;
+ 		return pon_tc_tcont_unload(pdev, tcont);
+ 	}
+ 
++	if (!pon_tc_parent_is_mq(pdev, opt->parent))
++		return -EOPNOTSUPP;
++
+ 	pending = tcont->ets_pending;
+ 	err = pon_tc_ets_offload(pdev, tcont, opt);
+ 	if (err) {
+@@ -212,6 +229,7 @@ static int pon_tc_ets(struct pon_dev *pd
+ 	}
+ 	tcont->ets = opt->replace_params;
+ 	tcont->ets.qstats = NULL;
++	tcont->ets_handle = opt->handle;
+ 	tcont->ets_set = true;
+ 	tcont->ets_refused = false;
+ 	return 0;
+--- a/net/pon/tests/conduit.c
++++ b/net/pon/tests/conduit.c
+@@ -27,6 +27,8 @@
+ #define T_ETS_BANDS		3
+ #define T_ETS_QUANTUM		1514
+ #define T_ETS_MAJOR		0x10000
++#define T_ETS_HANDLE		0xc0000
++#define T_ETS_HANDLE_NEW	0xd0000
+ #define T_GEM_QUEUE		5
+ #define T_KEY_PBIT		3
+ #define T_FLOW_BLOCK_UNKNOWN						\
+@@ -742,6 +744,15 @@ static void pon_addr_equal_test(struct k
+ 	KUNIT_EXPECT_EQ(test, watch->events, 0);
+ }
+ 
++static struct Qdisc t_mq_root = {
++	.flags	= TCQ_F_MQROOT,
++	.handle	= T_ETS_MAJOR,
++};
++
++static struct Qdisc t_plain_root = {
++	.handle	= T_ETS_MAJOR,
++};
++
+ static void t_ets_opt(struct tc_ets_qopt_offload *opt,
+ 		      enum tc_ets_command command, u32 parent)
+ {
+@@ -749,6 +760,7 @@ static void t_ets_opt(struct tc_ets_qopt
+ 
+ 	memset(opt, 0, sizeof(*opt));
+ 	opt->command = command;
++	opt->handle = T_ETS_HANDLE;
+ 	opt->parent = parent;
+ 	if (command != TC_ETS_REPLACE)
+ 		return;
+@@ -760,19 +772,42 @@ static void t_ets_opt(struct tc_ets_qopt
+ 	}
+ }
+ 
++static int t_ets_under(struct pon_test_ctx *ctx, struct Qdisc *root,
++		       struct tc_ets_qopt_offload *opt)
++{
++	struct net_device *dev = ctx->netdev;
++	struct Qdisc *old;
++	int err;
++
++	rtnl_lock();
++	old = rtnl_dereference(dev->qdisc);
++	rcu_assign_pointer(dev->qdisc, root);
++	err = pon_dev_setup_tc(ctx->pdev, TC_SETUP_QDISC_ETS, opt);
++	rcu_assign_pointer(dev->qdisc, old);
++	rtnl_unlock();
++
++	return err;
++}
++
+ static int t_ets(struct pon_test_ctx *ctx, enum tc_ets_command command,
+ 		 u32 parent)
+ {
+ 	struct tc_ets_qopt_offload opt;
+-	int err;
+ 
+ 	t_ets_opt(&opt, command, parent);
+ 
+-	rtnl_lock();
+-	err = pon_dev_setup_tc(ctx->pdev, TC_SETUP_QDISC_ETS, &opt);
+-	rtnl_unlock();
++	return t_ets_under(ctx, &t_mq_root, &opt);
++}
+ 
+-	return err;
++static int t_ets_handle(struct pon_test_ctx *ctx, enum tc_ets_command command,
++			u32 handle)
++{
++	struct tc_ets_qopt_offload opt;
++
++	t_ets_opt(&opt, command, TC_H_MAKE(T_ETS_MAJOR, T_TCONT_INDEX + 1));
++	opt.handle = handle;
++
++	return t_ets_under(ctx, &t_mq_root, &opt);
+ }
+ 
+ static int t_ets_index(struct pon_test_ctx *ctx, enum tc_ets_command command,
+@@ -870,6 +905,82 @@ static void pon_ets_refused_test(struct
+ 	t_ets_state_expect(test, tcont, false, false);
+ }
+ 
++static void pon_ets_parent_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct tc_ets_qopt_offload opt;
++	struct pon_tcont *tcont;
++
++	KUNIT_ASSERT_EQ(test, pon_test_conduit_register(test), 0);
++	tcont = pon_test_tcont_new(test, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	pon_test_alloc_bind(ctx, T_TCONT_ALLOC_ID);
++
++	KUNIT_EXPECT_EQ(test, t_ets(ctx, TC_ETS_REPLACE,
++				    TC_H_MAKE(T_ETS_HANDLE,
++					      T_TCONT_INDEX + 1)),
++			-EOPNOTSUPP);
++
++	t_ets_opt(&opt, TC_ETS_REPLACE,
++		  TC_H_MAKE(T_ETS_MAJOR, T_TCONT_INDEX + 1));
++	KUNIT_EXPECT_EQ(test, t_ets_under(ctx, &t_plain_root, &opt),
++			-EOPNOTSUPP);
++
++	KUNIT_EXPECT_EQ(test, ctx->conduit_setup_tcs, 0);
++	t_ets_state_expect(test, tcont, false, false);
++}
++
++static void pon_ets_take_over_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct pon_tcont *tcont;
++
++	KUNIT_ASSERT_EQ(test, pon_test_conduit_register(test), 0);
++	tcont = pon_test_tcont_new(test, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	pon_test_alloc_bind(ctx, T_TCONT_ALLOC_ID);
++
++	KUNIT_EXPECT_EQ(test, t_ets_handle(ctx, TC_ETS_REPLACE, T_ETS_HANDLE),
++			0);
++	KUNIT_EXPECT_EQ(test, t_ets_handle(ctx, TC_ETS_REPLACE,
++					   T_ETS_HANDLE_NEW), 0);
++	KUNIT_EXPECT_EQ(test, t_ets_handle(ctx, TC_ETS_STATS, T_ETS_HANDLE),
++			-EOPNOTSUPP);
++	KUNIT_EXPECT_EQ(test, t_ets_handle(ctx, TC_ETS_DESTROY, T_ETS_HANDLE),
++			-EOPNOTSUPP);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_setup_tcs, 2);
++	t_ets_state_expect(test, tcont, true, false);
++	KUNIT_EXPECT_EQ(test, t_ets_handle(ctx, TC_ETS_STATS,
++					   T_ETS_HANDLE_NEW), 0);
++
++	KUNIT_EXPECT_EQ(test, t_ets_handle(ctx, TC_ETS_DESTROY,
++					   T_ETS_HANDLE_NEW), 0);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_setup_tcs, 3);
++	t_ets_call_expect(test, 2, TC_ETS_DESTROY, T_TCONT_CHANNEL);
++	t_ets_state_expect(test, tcont, false, false);
++}
++
++static void pon_ets_take_over_refused_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct pon_tcont *tcont;
++
++	KUNIT_ASSERT_EQ(test, pon_test_conduit_register(test), 0);
++	tcont = pon_test_tcont_new(test, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	pon_test_alloc_bind(ctx, T_TCONT_ALLOC_ID);
++
++	KUNIT_EXPECT_EQ(test, t_ets_handle(ctx, TC_ETS_REPLACE, T_ETS_HANDLE),
++			0);
++	ctx->conduit_setup_tc_err = -EINVAL;
++	KUNIT_EXPECT_EQ(test, t_ets_handle(ctx, TC_ETS_REPLACE,
++					   T_ETS_HANDLE_NEW), -EINVAL);
++	ctx->conduit_setup_tc_err = 0;
++	KUNIT_EXPECT_EQ(test, t_ets_handle(ctx, TC_ETS_STATS,
++					   T_ETS_HANDLE_NEW), -EOPNOTSUPP);
++	KUNIT_EXPECT_EQ(test, t_ets_handle(ctx, TC_ETS_DESTROY, T_ETS_HANDLE),
++			0);
++	t_ets_call_expect(test, 2, TC_ETS_DESTROY, T_TCONT_CHANNEL);
++	t_ets_state_expect(test, tcont, false, false);
++}
++
+ static void pon_ets_after_unregister_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -2479,6 +2590,9 @@ static struct kunit_case pon_conduit_tes
+ 	KUNIT_CASE(pon_addr_pair_test),
+ 	KUNIT_CASE(pon_addr_equal_test),
+ 	KUNIT_CASE(pon_ets_refused_test),
++	KUNIT_CASE(pon_ets_parent_test),
++	KUNIT_CASE(pon_ets_take_over_test),
++	KUNIT_CASE(pon_ets_take_over_refused_test),
+ 	KUNIT_CASE(pon_ets_after_unregister_test),
+ 	KUNIT_CASE(pon_ets_unbound_test),
+ 	KUNIT_CASE(pon_ets_moved_test),

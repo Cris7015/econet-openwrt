@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 09:09:41 +0100
+Subject: [PATCH] net: pon: check the device id of omci-stats at build time
+
+pon_device_get_locked() reads the device id of every attribute set as
+PON_A_DEV_ID and has a build time check that the values agree.
+omci-stats-get uses it too, but its set is missing in the check.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ net/pon/pon_nl.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+--- a/net/pon/pon_nl.c
++++ b/net/pon/pon_nl.c
+@@ -321,7 +321,8 @@ int pon_device_get_locked(const struct g
+ 		     (int)PON_A_DEV_ID != (int)PON_A_FEC_DEV_ID ||
+ 		     (int)PON_A_DEV_ID != (int)PON_A_TC_STATS_DEV_ID ||
+ 		     (int)PON_A_DEV_ID != (int)PON_A_ALARM_DEV_ID ||
+-		     (int)PON_A_DEV_ID != (int)PON_A_OMCI_DEV_ID);
++		     (int)PON_A_DEV_ID != (int)PON_A_OMCI_DEV_ID ||
++		     (int)PON_A_DEV_ID != (int)PON_A_OMCI_STATS_DEV_ID);
+ 
+ 	if (GENL_REQ_ATTR_CHECK(info, PON_A_DEV_ID))
+ 		return -EINVAL;
