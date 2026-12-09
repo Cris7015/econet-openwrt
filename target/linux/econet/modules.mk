@@ -84,3 +84,71 @@ define KernelPackage/en751221-gpon/description
 endef
 
 $(eval $(call KernelPackage,en751221-gpon))
+
+define KernelPackage/kunit
+  SUBMENU:=$(OTHER_MENU)
+  TITLE:=KUnit test framework
+  DEFAULT:=n
+  DEPENDS:=@TARGET_econet
+  KCONFIG:= \
+	CONFIG_KUNIT \
+	CONFIG_KUNIT_AUTORUN_ENABLED=y \
+	CONFIG_KUNIT_DEBUGFS=y \
+	CONFIG_KUNIT_DEFAULT_ENABLED=y \
+	CONFIG_KUNIT_DEFAULT_TIMEOUT=300 \
+	CONFIG_PON_KUNIT_TEST=n
+  FILES:=$(LINUX_DIR)/lib/kunit/kunit.ko
+endef
+
+define KernelPackage/kunit/description
+ The KUnit framework of the kernel. A test module runs its suites when it
+ loads and prints the result to the kernel log.
+endef
+
+$(eval $(call KernelPackage,kunit))
+
+define KernelPackage/en751221-eth-kunit
+  SUBMENU:=$(OTHER_MENU)
+  TITLE:=KUnit tests of the EN751221 Ethernet driver
+  DEFAULT:=n
+  DEPENDS:=@TARGET_econet_en751221 +kmod-pon +kmod-kunit
+  KCONFIG:= \
+	CONFIG_NET_VENDOR_ECONET=y \
+	CONFIG_NET_ECONET_EN751221_ETH_KUNIT_TEST
+  FILES:= \
+	$(LINUX_DIR)/drivers/net/ethernet/econet/econet_pon_test.ko \
+	$(LINUX_DIR)/drivers/net/ethernet/econet/econet_ppe_pppoe_test.ko \
+	$(LINUX_DIR)/drivers/net/ethernet/econet/econet_ppe_test.ko \
+	$(LINUX_DIR)/drivers/net/ethernet/econet/econet_ppe_flow_test.ko \
+	$(LINUX_DIR)/drivers/net/ethernet/econet/econet_qdma_test.ko
+endef
+
+define KernelPackage/en751221-eth-kunit/description
+ KUnit tests of the Ethernet driver of the EcoNet EN751221 SoC family. They
+ run against fakes and touch no hardware. Nothing loads them at boot: use
+ modprobe to run them.
+endef
+
+$(eval $(call KernelPackage,en751221-eth-kunit))
+
+define KernelPackage/en751221-gpon-kunit
+  SUBMENU:=$(OTHER_MENU)
+  TITLE:=KUnit tests of the EN751221 GPON MAC driver
+  DEFAULT:=n
+  DEPENDS:=@TARGET_econet_en751221 +kmod-pon +kmod-kunit
+  KCONFIG:= \
+	CONFIG_NET_VENDOR_ECONET=y \
+	CONFIG_NET_ECONET_EN751221_GPON_KUNIT_TEST
+  FILES:= \
+	$(LINUX_DIR)/drivers/net/ethernet/econet/econet_gpon_hw_test.ko \
+	$(LINUX_DIR)/drivers/net/ethernet/econet/econet_gpon_ploam_test.ko \
+	$(LINUX_DIR)/drivers/net/ethernet/econet/econet_gpon_table_test.ko
+endef
+
+define KernelPackage/en751221-gpon-kunit/description
+ KUnit tests of the GPON MAC driver of the EcoNet EN751221 SoC family. They
+ run against fakes and touch no hardware. Nothing loads them at boot: use
+ modprobe to run them.
+endef
+
+$(eval $(call KernelPackage,en751221-gpon-kunit))
