@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 18:00:00 +0100
+Subject: [PATCH] net: pon: pass a loss of the link on after a repeated start
+
+A dev-set with enable 1 on a started link makes the core forget that it
+passed the link to the driver as up. A driver may keep a started link as it
+is, as the EcoNet one does. The next loss of signal is then no change for
+the core, the driver does not hear of it and the ONU stays in O5.
+
+Forget the link when the driver parked it. That is enough for a start too,
+because the PCS work passes nothing on while the link is stopped. A stop
+that the driver refused leaves the link as it was.
+
+A hold needs the driver to hear of the link again as well. Forget it when
+the device leaves O5 into the hold, not before the driver decided whether
+to leave.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ include/net/pon/types.h |  2 ++
+ net/pon/pon_pcs.c       | 15 +++++++-------
+ net/pon/pon_state.c     |  5 ++++-
+ net/pon/tests/pcs.c     | 46 +++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 60 insertions(+), 8 deletions(-)
+
+--- a/include/net/pon/types.h
++++ b/include/net/pon/types.h
+@@ -729,6 +729,8 @@ struct pon_dev {
+ struct pon_dev_ops {
+ 	/**
+ 	 * @enable: start or stop the ONU upstream link
++	 * A start can come for a link that is started. The driver may keep
++	 * the link as it is or start the activation again.
+ 	 * A started link stays in O1 and sends nothing until pcs_link or
+ 	 * pon_dev_pcs_sync() reports the downstream. The core withholds it
+ 	 * for a while after a stop in O5. A driver that ends a session in O5
+--- a/net/pon/pon_pcs.c
++++ b/net/pon/pon_pcs.c
+@@ -272,7 +272,6 @@ void pon_dev_session_end(struct pon_dev
+ 	if (pdev->going_away || pdev->ploam != PON_PLOAM_STATE_O5)
+ 		return;
+ 
+-	pon_pcs_link_forget(pdev);
+ 	pon_delayed_work_queue(pdev, &pdev->hold_work, PON_SESSION_HOLD);
+ }
+ EXPORT_SYMBOL_GPL(pon_dev_session_end);
+@@ -283,8 +282,9 @@ EXPORT_SYMBOL_GPL(pon_dev_session_end);
+  * @on: start the link when true, stop it when false
+  * @extack: the netlink extended ack
+  *
+- * Forgets the link last passed to the driver, so that the driver hears of it
+- * again once a restarted link has sync. A stop in O5 begins the hold of
++ * A stop forgets the link last passed to the driver, so that the driver hears
++ * of it again after the next start. A start does not: the driver may already
++ * run and then still has the link. A stop in O5 begins the hold of
+  * pon_dev_session_end() and so does a start for which the driver leaves O5. A
+  * driver that is still in O5 afterwards kept its session.
+  *
+@@ -297,8 +297,9 @@ int pon_dev_enable(struct pon_dev *pdev,
+ 	int err;
+ 
+ 	pon_dev_session_end(pdev);
+-	pon_pcs_link_forget(pdev);
+ 	err = pdev->ops->enable(pdev, on, extack);
++	if (!err && !on)
++		pon_pcs_link_forget(pdev);
+ 	if (pdev->ploam == PON_PLOAM_STATE_O5)
+ 		pon_delayed_work_cancel(pdev, &pdev->hold_work);
+ 
+@@ -309,9 +310,9 @@ int pon_dev_enable(struct pon_dev *pdev,
+  * pon_pcs_link_forget() - forget the link last passed to the driver
+  * @pdev: PON device structure
+  *
+- * For the core, before it calls the driver's enable callback, which starts
+- * or parks the link. The next read with sync then passes the link on as up
+- * again, without a down first.
++ * For the core, when the driver parks the link or leaves O5 into the hold of
++ * pon_dev_session_end(). The next read with sync then passes the link on as
++ * up again, without a down first.
+  *
+  * Context: Called with @pdev->lock held.
+  */
+--- a/net/pon/pon_state.c
++++ b/net/pon/pon_state.c
+@@ -352,10 +352,13 @@ int pon_dev_state_report(struct pon_dev
+ 	netdev_info(pdev->main_netdev, "PLOAM state %s -> %s\n",
+ 		    pon_dev_state_name(pdev, old),
+ 		    pon_dev_state_name(pdev, state));
+-	if (old == PON_PLOAM_STATE_O5 && timer_pending(&pdev->hold_work.timer))
++	if (old == PON_PLOAM_STATE_O5 &&
++	    timer_pending(&pdev->hold_work.timer)) {
++		pon_pcs_link_forget(pdev);
+ 		netdev_info(pdev->main_netdev,
+ 			    "no new activation for %u ms\n",
+ 			    jiffies_to_msecs(PON_SESSION_HOLD));
++	}
+ 	pon_dev_lods_count(pdev, old, state);
+ 
+ 	pon_offload_flush_sched(pdev);
+--- a/net/pon/tests/pcs.c
++++ b/net/pon/tests/pcs.c
+@@ -943,6 +943,49 @@ static void pon_pcs_hold_unregister_test
+ 	KUNIT_EXPECT_FALSE(test, t_hold(ctx));
+ }
+ 
++static void t_loss_expect(struct pon_test_ctx *ctx)
++{
++	struct kunit *test = ctx->test;
++
++	t_pcs_of(ctx)->state.sync = false;
++	t_pcs_report(ctx, false);
++	KUNIT_ASSERT_EQ(test, ctx->pcs_calls, 2);
++	KUNIT_EXPECT_FALSE(test, ctx->pcs_log[1]);
++	KUNIT_EXPECT_TRUE(test, t_lods(ctx));
++}
++
++static void pon_pcs_enable_twice_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	t_session_start(ctx);
++	KUNIT_ASSERT_EQ(test, t_enable(ctx, 1), 0);
++	KUNIT_ASSERT_EQ(test, t_enable(ctx, 1), 0);
++	KUNIT_EXPECT_EQ(test, ctx->enables, 3);
++	t_loss_expect(ctx);
++}
++
++static void pon_pcs_enable_twice_o2_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	t_link_up(ctx);
++	t_state(ctx, PON_PLOAM_STATE_O2);
++	KUNIT_ASSERT_EQ(test, t_enable(ctx, 1), 0);
++	t_loss_expect(ctx);
++}
++
++static void pon_pcs_stop_refused_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	t_session_start(ctx);
++	ctx->enable_err = -EIO;
++	KUNIT_ASSERT_EQ(test, t_enable(ctx, 0), -EIO);
++	KUNIT_EXPECT_FALSE(test, t_hold(ctx));
++	t_loss_expect(ctx);
++}
++
+ static struct kunit_case pon_pcs_test_cases[] = {
+ 	KUNIT_CASE(pon_pcs_register_test),
+ 	KUNIT_CASE(pon_pcs_lookup_none_test),
+@@ -973,6 +1016,9 @@ static struct kunit_case pon_pcs_test_ca
+ 	KUNIT_CASE(pon_pcs_hold_enable_in_o5_test),
+ 	KUNIT_CASE(pon_pcs_hold_driver_test),
+ 	KUNIT_CASE(pon_pcs_hold_unregister_test),
++	KUNIT_CASE(pon_pcs_enable_twice_test),
++	KUNIT_CASE(pon_pcs_enable_twice_o2_test),
++	KUNIT_CASE(pon_pcs_stop_refused_test),
+ 	{}
+ };
+ 

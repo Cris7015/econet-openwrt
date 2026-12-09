@@ -1,0 +1,231 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 14:00:00 +0100
+Subject: [PATCH] net: pon: report the upstream FEC of a device
+
+A G-PON OLT turns the upstream FEC on and off with the Use_FEC flag of each
+allocation (ITU-T G.984.3 clause 8.1.3.6.2), independent of the downstream
+FEC. ethtool has one active encoding per interface and reports the
+downstream, so nothing reports the upstream.
+
+Add the attribute upstream-fec to fec-get, filled by the optional driver
+callback upstream_fec. It is absent when the driver does not report the
+state or cannot tell it now.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/netlink/specs/pon.yaml | 10 ++++++++++
+ Documentation/networking/pon.rst     |  3 ++-
+ include/net/pon/types.h              |  9 +++++++++
+ include/uapi/linux/pon.h             |  1 +
+ net/pon/pon_nl.c                     | 23 +++++++++++++++++++++-
+ net/pon/pon_state.c                  |  6 +++---
+ net/pon/tests/fixture.c              | 12 ++++++++++++
+ net/pon/tests/nl.c                   | 29 ++++++++++++++++++++++++++++
+ net/pon/tests/pon_test.h             |  2 ++
+ 9 files changed, 90 insertions(+), 5 deletions(-)
+
+--- a/Documentation/netlink/specs/pon.yaml
++++ b/Documentation/netlink/specs/pon.yaml
+@@ -571,6 +571,15 @@ attribute-sets:
+           Seconds in which at least one uncorrectable FEC codeword was
+           received (ITU-T G.988 clause 9.2.9), monotonic.
+         type: uint
++      -
++        name: upstream-fec
++        doc: |
++          1 while the MAC adds FEC to the upstream bursts, 0 while it does
++          not. The OLT asks for it with the Use_FEC flag of its allocations
++          (ITU-T G.984.3 clause 8.1.3.6.2). The counters of this set are
++          those of the downstream. Absent when the driver does not report
++          it, and in the gpon mode outside the activation state O5.
++        type: u8
+   -
+     name: tc-stats
+     attributes:
+@@ -1230,6 +1239,7 @@ operations:
+             - corrected-bytes
+             - total-codewords
+             - seconds
++            - upstream-fec
+         pre: pon-device-get-locked
+         post: pon-device-unlock
+ 
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -426,7 +426,8 @@ the devices with ``dev-get``. The same t
+ the data interface as corrected and uncorrectable blocks, beside the encoding
+ of the downstream, so a reader without the family sees them too. The upstream
+ FEC, which a G-PON OLT turns on and off with the Use_FEC flag of G.984.3 clause
+-8.1.3.6.2, is not reported.
++8.1.3.6.2, is in ``fec-get`` alone, as ``upstream-fec``. The attribute is absent
++when the driver does not report the state and, in the GPON mode, outside O5.
+ 
+ ``tc-stats-get`` returns the counters of the transmission convergence layer
+ of a device in four groups, one nest each. Three of them hold the counters of
+--- a/include/net/pon/types.h
++++ b/include/net/pon/types.h
+@@ -819,6 +819,15 @@ struct pon_dev_ops {
+ 	int (*fec_stats)(struct pon_dev *pdev, struct pon_fec_stats *stats);
+ 
+ 	/**
++	 * @upstream_fec: whether the MAC adds FEC to the upstream bursts now,
++	 *		  optional. For a MAC that reads it from the Use_FEC
++	 *		  flag of the allocations (ITU-T G.984.3 clause
++	 *		  8.1.3.6.2). Return an error while no allocation can
++	 *		  tell, as outside O5. Without it, and on an error, the
++	 *		  device reports no state. Instance lock held.
++	 */
++	int (*upstream_fec)(struct pon_dev *pdev, bool *on);
++	/**
+ 	 * @pcs_link: the link of the attached PON PCS went up or down,
+ 	 *	      mandatory for a driver that attaches one, as is @enable.
+ 	 *	      The core calls it only while the link is enabled and only
+--- a/include/uapi/linux/pon.h
++++ b/include/uapi/linux/pon.h
+@@ -240,6 +240,7 @@ enum {
+ 	PON_A_FEC_CORRECTED_BYTES,
+ 	PON_A_FEC_TOTAL_CODEWORDS,
+ 	PON_A_FEC_SECONDS,
++	PON_A_FEC_UPSTREAM_FEC,
+ 
+ 	__PON_A_FEC_MAX,
+ 	PON_A_FEC_MAX = (__PON_A_FEC_MAX - 1)
+--- a/net/pon/pon_nl.c
++++ b/net/pon/pon_nl.c
+@@ -1971,6 +1971,26 @@ static int pon_nl_gem_stats_fill_pos(str
+ }
+ 
+ /**
++ * pon_nl_upstream_fec_put() - put the state of the upstream FEC of a device
++ * @pdev: the PON device
++ * @rsp: the skb to fill
++ *
++ * The attribute is left out when the driver does not report the state.
++ *
++ * Context: Called with @pdev->lock held.
++ * Return: 0, or -EMSGSIZE when the attribute does not fit.
++ */
++static int pon_nl_upstream_fec_put(struct pon_dev *pdev, struct sk_buff *rsp)
++{
++	bool on;
++
++	if (!pdev->ops->upstream_fec || pdev->ops->upstream_fec(pdev, &on))
++		return 0;
++
++	return nla_put_u8(rsp, PON_A_FEC_UPSTREAM_FEC, on);
++}
++
++/**
+  * pon_nl_fec_fill() - put the FEC counters of a device into an skb
+  * @pdev: the PON device
+  * @rsp: the skb to fill
+@@ -2008,7 +2028,8 @@ pon_nl_fec_fill(struct pon_dev *pdev, st
+ 			 fec->corrected_bytes) ||
+ 	    nla_put_uint(rsp, PON_A_FEC_TOTAL_CODEWORDS,
+ 			 fec->total_codewords) ||
+-	    nla_put_uint(rsp, PON_A_FEC_SECONDS, fec->seconds))
++	    nla_put_uint(rsp, PON_A_FEC_SECONDS, fec->seconds) ||
++	    pon_nl_upstream_fec_put(pdev, rsp))
+ 		goto err_cancel_msg;
+ 
+ 	genlmsg_end(rsp, hdr);
+--- a/net/pon/pon_state.c
++++ b/net/pon/pon_state.c
+@@ -480,9 +480,9 @@ EXPORT_SYMBOL_GPL(pon_dev_fec_stats);
+  * G.984.3 clause 8.1.3.2). The ONU follows, so the configured encoding is
+  * automatic. The active encoding is what the attached PON PCS reads from the
+  * frames: Reed-Solomon, off, or none while the receiver has no sync. The
+- * upstream FEC is not reported. The OLT sets it with the Use_FEC flag of each
+- * allocation (clause 8.1.3.6.2) and ethtool has one active encoding per
+- * interface.
++ * upstream FEC is not reported here. The OLT sets it with the Use_FEC flag of
++ * each allocation (clause 8.1.3.6.2) and ethtool has one active encoding per
++ * interface, so it goes to the upstream-fec attribute of fec-get.
+  *
+  * Context: Called with @pdev->lock held. May sleep.
+  * Return: 0, or -EOPNOTSUPP without a PON PCS.
+--- a/net/pon/tests/fixture.c
++++ b/net/pon/tests/fixture.c
+@@ -188,6 +188,17 @@ static int pon_test_fec_stats(struct pon
+ 	return 0;
+ }
+ 
++static int pon_test_upstream_fec(struct pon_dev *pdev, bool *on)
++{
++	struct pon_test_ctx *ctx = pon_test_drv(pdev);
++
++	if (ctx->upstream_fec_err)
++		return ctx->upstream_fec_err;
++	*on = ctx->upstream_fec;
++
++	return 0;
++}
++
+ static int pon_test_tc_stats(struct pon_dev *pdev, struct pon_tc_stats *stats)
+ {
+ 	struct pon_test_ctx *ctx = pon_test_drv(pdev);
+@@ -313,6 +324,7 @@ const struct pon_dev_ops pon_test_ops_fu
+ 	.gem_stats	= pon_test_gem_stats,
+ 	.gem_encrypted	= pon_test_gem_encrypted,
+ 	.fec_stats	= pon_test_fec_stats,
++	.upstream_fec	= pon_test_upstream_fec,
+ 	.pcs_link	= pon_test_pcs_link,
+ 	.tc_stats	= pon_test_tc_stats,
+ 	.response_time	= pon_test_response_time,
+--- a/net/pon/tests/nl.c
++++ b/net/pon/tests/nl.c
+@@ -1960,6 +1960,34 @@ static void pon_nl_fec_totals_test(struc
+ 	KUNIT_EXPECT_EQ(test, nla_get_uint(tb[PON_A_FEC_SECONDS]), 5);
+ }
+ 
++static void pon_nl_fec_upstream_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct nlattr *tb[PON_A_FEC_MAX + 1];
++
++	KUNIT_ASSERT_EQ(test, t_simple_get(ctx, PON_CMD_FEC_GET, tb,
++					   PON_A_FEC_MAX), 0);
++	KUNIT_ASSERT_NOT_NULL(test, tb[PON_A_FEC_UPSTREAM_FEC]);
++	KUNIT_EXPECT_EQ(test, t_u8(ctx, tb[PON_A_FEC_UPSTREAM_FEC]), 0);
++
++	ctx->upstream_fec = true;
++	KUNIT_ASSERT_EQ(test, t_simple_get(ctx, PON_CMD_FEC_GET, tb,
++					   PON_A_FEC_MAX), 0);
++	KUNIT_ASSERT_NOT_NULL(test, tb[PON_A_FEC_UPSTREAM_FEC]);
++	KUNIT_EXPECT_EQ(test, t_u8(ctx, tb[PON_A_FEC_UPSTREAM_FEC]), 1);
++
++	ctx->upstream_fec_err = -ENETDOWN;
++	KUNIT_ASSERT_EQ(test, t_simple_get(ctx, PON_CMD_FEC_GET, tb,
++					   PON_A_FEC_MAX), 0);
++	KUNIT_EXPECT_NULL(test, tb[PON_A_FEC_UPSTREAM_FEC]);
++
++	ctx->upstream_fec_err = 0;
++	pon_test_ops_set(ctx, &pon_test_ops);
++	KUNIT_ASSERT_EQ(test, t_simple_get(ctx, PON_CMD_FEC_GET, tb,
++					   PON_A_FEC_MAX), 0);
++	KUNIT_EXPECT_NULL(test, tb[PON_A_FEC_UPSTREAM_FEC]);
++}
++
+ static void pon_nl_event_alloc_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -3525,6 +3553,7 @@ static struct kunit_case pon_nl_test_cas
+ 	KUNIT_CASE(pon_nl_omci_stats_test),
+ 	KUNIT_CASE(pon_nl_fec_error_test),
+ 	KUNIT_CASE(pon_nl_fec_totals_test),
++	KUNIT_CASE(pon_nl_fec_upstream_test),
+ 	KUNIT_CASE(pon_nl_event_alloc_test),
+ 	KUNIT_CASE(pon_nl_event_reboot_test),
+ 	KUNIT_CASE(pon_nl_event_mib_reset_test),
+--- a/net/pon/tests/pon_test.h
++++ b/net/pon/tests/pon_test.h
+@@ -88,6 +88,8 @@ struct pon_test_ctx {
+ 	int tc_stats_err;
+ 	u32 response_time;
+ 	int response_time_err;
++	bool upstream_fec;
++	int upstream_fec_err;
+ 	unsigned int gem_xmits;
+ 	u16 gem_xmit_id;
+ 	int gem_xmit_err;

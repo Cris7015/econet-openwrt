@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 09:09:41 +0100
+Subject: [PATCH] net: pon: refuse a broadcast key in the GPON mode
+
+The specification says that no device in the gpon mode takes a broadcast
+key, because ITU-T G.988 clause 9.13.11 defines broadcast keys for G.987
+systems only. The handler looks at the bcast_key_set callback alone, so a
+driver of a MAC that runs both modes gets the call in the GPON mode too.
+
+Answer -EOPNOTSUPP in the GPON mode, as for a driver without the callback.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/networking/pon.rst |  4 +++-
+ net/pon/pon_nl.c                 |  9 +++++++--
+ net/pon/tests/nl.c               | 15 +++++++++++++++
+ 3 files changed, 25 insertions(+), 3 deletions(-)
+
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -625,7 +625,9 @@ C.15.5.4), or clears the index. G-PON ha
+ notification or dump carries a key. Both are refused with ``-ENETDOWN``
+ outside O5, except the clear. Both answer ``-EOPNOTSUPP`` when the driver does
+ not take the key. A driver without the ``bcast_key_set`` operation keeps the
+-broadcast key ring refused at ``gem-new``, except in the GPON mode.
++broadcast key ring refused at ``gem-new``, except in the GPON mode. In that
++mode the core answers ``bcast-key-set`` with ``-EOPNOTSUPP`` itself and does
++not call the driver.
+ 
+ Internals
+ =========
+--- a/net/pon/pon_nl.c
++++ b/net/pon/pon_nl.c
+@@ -2670,8 +2670,8 @@ int pon_nl_msk_set_doit(struct sk_buff *
+  * notification carries it.
+  *
+  * Context: Called with the device lock held by pon_device_get_locked().
+- * Return: 0, -EINVAL without the key index, -EOPNOTSUPP without the op,
+- * -ENETDOWN for a key outside O5, or the error of the op.
++ * Return: 0, -EINVAL without the key index, -EOPNOTSUPP in the GPON mode or
++ * without the op, -ENETDOWN for a key outside O5, or the error of the op.
+  */
+ int pon_nl_bcast_key_set_doit(struct sk_buff *skb, struct genl_info *info)
+ {
+@@ -2683,6 +2683,11 @@ int pon_nl_bcast_key_set_doit(struct sk_
+ 
+ 	if (GENL_REQ_ATTR_CHECK(info, PON_A_DEV_BCAST_KEY_INDEX))
+ 		return -EINVAL;
++	if (pdev->mode == PON_MODE_GPON) {
++		NL_SET_ERR_MSG(info->extack,
++			       "a GPON device has no broadcast key");
++		return -EOPNOTSUPP;
++	}
+ 	if (!pdev->ops->bcast_key_set)
+ 		return -EOPNOTSUPP;
+ 	index = nla_get_u32(info->attrs[PON_A_DEV_BCAST_KEY_INDEX]);
+--- a/net/pon/tests/nl.c
++++ b/net/pon/tests/nl.c
+@@ -3567,6 +3567,20 @@ static void pon_nl_gpon_gem_new_key_ring
+ 			PON_GEM_KEY_RING_BROADCAST);
+ }
+ 
++static void pon_nl_gpon_bcast_key_set_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	KUNIT_EXPECT_EQ(test, t_bcast_key_set(ctx, 1, 0x11), -EOPNOTSUPP);
++	KUNIT_EXPECT_EQ(test, t_bcast_key_set(ctx, 1, -1), -EOPNOTSUPP);
++	KUNIT_EXPECT_EQ(test, ctx->bcast_sets, 0);
++
++	KUNIT_ASSERT_EQ(test, t_dev_set_mode_reg_id(ctx, PON_MODE_XGS_PON,
++						    T_GPON_PASSWORD), 0);
++	KUNIT_EXPECT_EQ(test, t_bcast_key_set(ctx, 1, -1), 0);
++	KUNIT_EXPECT_EQ(test, ctx->bcast_sets, 1);
++}
++
+ static void pon_nl_gpon_gem_map_id_range_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -3682,6 +3696,7 @@ static struct kunit_case pon_nl_gpon_tes
+ 	KUNIT_CASE(pon_nl_gpon_tcont_set_alloc_id_table_5_2_test),
+ 	KUNIT_CASE(pon_nl_gpon_gem_new_id_range_test),
+ 	KUNIT_CASE(pon_nl_gpon_gem_new_key_ring_test),
++	KUNIT_CASE(pon_nl_gpon_bcast_key_set_test),
+ 	KUNIT_CASE(pon_nl_gpon_gem_map_id_range_test),
+ 	KUNIT_CASE(pon_nl_gpon_dev_set_password_test),
+ 	KUNIT_CASE(pon_nl_gpon_dev_set_password_pad_test),

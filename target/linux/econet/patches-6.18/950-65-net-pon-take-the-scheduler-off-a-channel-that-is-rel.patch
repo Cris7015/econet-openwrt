@@ -1,0 +1,319 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 09:09:42 +0100
+Subject: [PATCH] net: pon: take the scheduler off a channel that is released
+
+The core leaves the scheduler of a T-CONT on its transmit channel when the
+driver releases the channel, at a tcont-dealloc event and when the ONU
+drops out of its session. The T-CONT keeps its claim on the channel until
+it gets another one. If another T-CONT takes the channel first, two things
+go wrong:
+
+- Without an ets qdisc of its own it runs under the scheduler of the T-CONT
+  before it.
+- With one, a delete of its qdisc does not reach the conduit, because
+  pon_tc_channel_destroy() finds that the T-CONT before it still names the
+  channel.
+
+End the claim with the release: note the channel in ets_stale, as for a
+T-CONT that is deleted, and let tc_work take the scheduler off. tc_work
+does this before it offloads the pending schedulers, so the next owner of
+the channel keeps its own. It leaves the channel alone if tc offloaded the
+scheduler of the next owner before tc_work ran.
+
+A T-CONT that tcont-set moves to an alloc-id without a channel kept its
+claim in the same way, because pon_tc_ets_offload() returned before it took
+the scheduler off. Take it off first.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/networking/pon.rst |  10 ++-
+ include/net/pon/types.h          |   3 +-
+ net/pon/pon_tc.c                 |  31 +++++---
+ net/pon/tests/conduit.c          | 126 ++++++++++++++++++++++++++++++-
+ 4 files changed, 150 insertions(+), 20 deletions(-)
+
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -475,10 +475,12 @@ T-CONT to another alloc-id, because the
+ The core does all of this from a work item that holds rtnl as the qdisc layer
+ does. A channel keeps a scheduler until it is told otherwise, so the core
+ takes the scheduler off the channel it offloaded it to when the T-CONT leaves
+-that channel: when the T-CONT moves to another alloc-id, when the qdisc is
+-deleted, when the T-CONT is deleted and when the MAC driver unregisters. It
+-leaves the channel alone when the scheduler of another T-CONT sits there by
+-then.
++that channel: when the driver released the channel, when the T-CONT moves to
++another alloc-id, when the qdisc is deleted, when the T-CONT is deleted and
++when the MAC driver unregisters. It leaves the channel alone when the scheduler
++of another T-CONT sits there by then. The work item takes the schedulers off
++the released channels before it offloads the pending ones, so the next owner of
++a channel never loses its own scheduler to the one before.
+ 
+ Only a direct child of the ``mq`` at the root is offloaded. An ``ets`` qdisc
+ below another qdisc stays in software. The qdisc layer destroys a qdisc after
+--- a/include/net/pon/types.h
++++ b/include/net/pon/types.h
+@@ -682,7 +682,8 @@ struct pon_conduit_ops {
+  *	     schedulers of @ets_stale off. Runs under rtnl, which the
+  *	     conduit's ndo_setup_tc path needs
+  * @ets_stale: conduit transmit channels that still hold the scheduler of a
+- *	       deleted T-CONT, until @tc_work takes it off
++ *	       T-CONT that was deleted or lost the channel, until @tc_work
++ *	       takes it off
+  * @going_away: set on the unregister path, so a work item already past its
+  *		scheduling point does not reach a driver that is leaving
+  * @rcu: RCU head for freeing the structure
+--- a/net/pon/pon_tc.c
++++ b/net/pon/pon_tc.c
+@@ -104,9 +104,7 @@ static int pon_tc_ets_offload(struct pon
+ 
+ 	channel = pdev->ops->tcont_channel(pdev, &tcont->cfg);
+ 	tcont->ets_pending = channel == -ENOLINK;
+-	if (channel == -ENOLINK)
+-		return 0;
+-	if (channel < 0)
++	if (channel < 0 && channel != -ENOLINK)
+ 		return channel;
+ 
+ 	if (tcont->ets_offloaded && tcont->ets_channel != channel) {
+@@ -116,6 +114,8 @@ static int pon_tc_ets_offload(struct pon
+ 				    "removing the scheduler of T-CONT %u from channel %u failed: %d\n",
+ 				    tcont->cfg.index, tcont->ets_channel, err);
+ 	}
++	if (channel == -ENOLINK)
++		return 0;
+ 
+ 	err = pon_conduit_setup_tc(pdev, channel, TC_SETUP_QDISC_ETS, opt,
+ 				   &paired);
+@@ -320,7 +320,7 @@ static void pon_tc_tcont_rebind(struct p
+ }
+ 
+ /**
+- * pon_tc_stale_destroy() - take the schedulers of deleted T-CONTs off
++ * pon_tc_stale_destroy() - take the schedulers off the released channels
+  * @pdev:	PON device structure
+  *
+  * Sends TC_ETS_DESTROY for every channel in @pdev->ets_stale that no
+@@ -348,8 +348,8 @@ static void pon_tc_stale_destroy(struct
+  * pon_tc_rebind() - bring every scheduler to the channel of its T-CONT
+  * @pdev:	PON device structure
+  *
+- * Takes the schedulers of deleted T-CONTs off their channels, then
+- * offloads the pending scheduler of every T-CONT. Does nothing once
++ * Takes the schedulers off the released channels, then offloads the
++ * pending scheduler of every T-CONT. Does nothing once
+  * pon_dev_unregister() has begun.
+  *
+  * Context: Runs from @pdev->tc_work, with rtnl and @pdev->lock held.
+@@ -367,11 +367,12 @@ void pon_tc_rebind(struct pon_dev *pdev)
+ }
+ 
+ /**
+- * pon_tc_tcont_release() - a T-CONT is about to be deleted
++ * pon_tc_tcont_release() - a T-CONT gives up its channel
+  * @pdev:	PON device structure
+  * @tcont:	the T-CONT, still on the list
+  *
+- * The netlink handler that deletes the T-CONT holds no rtnl, which the
++ * For a T-CONT that is about to be deleted or whose alloc-id lost its
++ * channel. The caller holds no rtnl, which the
+  * conduit's setup_tc needs. So the channel its scheduler sits on is noted
+  * in @pdev->ets_stale and pon_tc_rebind() takes the scheduler off from
+  * @pdev->tc_work.
+@@ -475,6 +476,13 @@ void pon_tc_conduit_paired(struct pon_de
+ 		pon_tc_rebind_sched(pdev);
+ }
+ 
++static void pon_tc_tcont_unbound(struct pon_dev *pdev, struct pon_tcont *tcont)
++{
++	pon_tc_tcont_release(pdev, tcont);
++	if (tcont->ets_set)
++		tcont->ets_pending = true;
++}
++
+ /**
+  * pon_tc_alloc_unbound() - an alloc-id lost its channel
+  * @pdev:	PON device structure
+@@ -492,8 +500,8 @@ void pon_tc_alloc_unbound(struct pon_dev
+ 	lockdep_assert_held(&pdev->lock);
+ 
+ 	list_for_each_entry(tcont, &pdev->tconts, list)
+-		if (tcont->cfg.alloc_id == alloc_id && tcont->ets_set)
+-			tcont->ets_pending = true;
++		if (tcont->cfg.alloc_id == alloc_id)
++			pon_tc_tcont_unbound(pdev, tcont);
+ }
+ 
+ void pon_tc_session_ended(struct pon_dev *pdev)
+@@ -503,6 +511,5 @@ void pon_tc_session_ended(struct pon_dev
+ 	lockdep_assert_held(&pdev->lock);
+ 
+ 	list_for_each_entry(tcont, &pdev->tconts, list)
+-		if (tcont->ets_set)
+-			tcont->ets_pending = true;
++		pon_tc_tcont_unbound(pdev, tcont);
+ }
+--- a/net/pon/tests/conduit.c
++++ b/net/pon/tests/conduit.c
+@@ -1038,6 +1038,7 @@ static void pon_ets_unbound_test(struct
+ 	pon_test_alloc_release(ctx, T_TCONT_ALLOC_ID);
+ 	t_ets_state_expect(test, tcont, true, true);
+ 	KUNIT_EXPECT_EQ(test, t_ets_tcont(ctx, TC_ETS_DESTROY), 0);
++	flush_work(&ctx->pdev->tc_work);
+ 	KUNIT_EXPECT_EQ(test, ctx->conduit_setup_tcs, 2);
+ 	t_ets_call_expect(test, 1, TC_ETS_DESTROY, T_TCONT_CHANNEL);
+ 	t_ets_state_expect(test, tcont, false, false);
+@@ -1280,13 +1281,13 @@ static void pon_ets_session_end_test(str
+ 	flush_work(&ctx->pdev->tc_work);
+ 	t_ets_state_expect(test, tcont, true, true);
+ 	KUNIT_EXPECT_EQ(test, t_ets_tcont(ctx, TC_ETS_STATS), -EOPNOTSUPP);
+-	KUNIT_EXPECT_EQ(test, ctx->conduit_setup_tcs, 1);
++	KUNIT_ASSERT_EQ(test, ctx->conduit_setup_tcs, 2);
++	t_ets_call_expect(test, 1, TC_ETS_DESTROY, T_TCONT_CHANNEL);
+ 
+ 	ctx->channel_shift = 1;
+ 	pon_test_alloc_assign(ctx, T_TCONT_ALLOC_ID);
+ 	flush_work(&ctx->pdev->tc_work);
+ 	KUNIT_ASSERT_EQ(test, ctx->conduit_setup_tcs, 3);
+-	t_ets_call_expect(test, 1, TC_ETS_DESTROY, T_TCONT_CHANNEL);
+ 	t_ets_call_expect(test, 2, TC_ETS_REPLACE, T_TCONT_CHANNEL + 1);
+ 	t_ets_state_expect(test, tcont, true, false);
+ 	KUNIT_EXPECT_EQ(test, t_ets_tcont(ctx, TC_ETS_STATS), 0);
+@@ -1303,9 +1304,121 @@ static void pon_ets_session_same_channel
+ 	pon_test_alloc_assign(ctx, T_TCONT_ALLOC_ID);
+ 	flush_work(&ctx->pdev->tc_work);
+ 
++	KUNIT_ASSERT_EQ(test, ctx->conduit_setup_tcs, 3);
++	t_ets_call_expect(test, 1, TC_ETS_DESTROY, T_TCONT_CHANNEL);
++	t_ets_call_expect(test, 2, TC_ETS_REPLACE, T_TCONT_CHANNEL);
++	t_ets_state_expect(test, tcont, true, false);
++}
++
++static void t_channel_release_session(struct pon_test_ctx *ctx)
++{
++	pon_test_alloc_drop_all(ctx);
++	pon_test_state_report(ctx, PON_PLOAM_STATE_O2);
++}
++
++static void t_channel_release_dealloc(struct pon_test_ctx *ctx)
++{
++	pon_test_alloc_release(ctx, T_TCONT_ALLOC_ID);
++}
++
++struct t_channel_release {
++	const char *name;
++	void (*run)(struct pon_test_ctx *ctx);
++};
++
++static const struct t_channel_release t_channel_releases[] = {
++	{ "session end", t_channel_release_session },
++	{ "tcont-dealloc", t_channel_release_dealloc },
++};
++
++KUNIT_ARRAY_PARAM_DESC(t_channel_release, t_channel_releases, name);
++
++static void t_channel_take_over(struct kunit *test)
++{
++	const struct t_channel_release *release = test->param_value;
++	struct pon_test_ctx *ctx = test->priv;
++
++	release->run(ctx);
++	ctx->channel_shift = T_TCONT_CHANNEL - T_OTHER_CHANNEL;
++	pon_test_alloc_assign(ctx, T_OTHER_ALLOC_ID);
++}
++
++static void pon_ets_released_no_ets_test(struct kunit *test)
++{
++	struct pon_tcont *tcont = t_ets_session_start(test);
++	struct pon_test_ctx *ctx = test->priv;
++
++	pon_test_tcont_new(test, T_OTHER_TCONT_INDEX, T_OTHER_ALLOC_ID);
++	t_channel_take_over(test);
++	flush_work(&ctx->pdev->tc_work);
++
++	KUNIT_ASSERT_EQ(test, ctx->conduit_setup_tcs, 2);
++	t_ets_call_expect(test, 1, TC_ETS_DESTROY, T_TCONT_CHANNEL);
++	t_ets_state_expect(test, tcont, true, true);
++}
++
++static void pon_ets_released_next_ets_test(struct kunit *test)
++{
++	struct pon_tcont *tcont = t_ets_session_start(test);
++	struct pon_test_ctx *ctx = test->priv;
++
++	pon_test_tcont_new(test, T_OTHER_TCONT_INDEX, T_OTHER_ALLOC_ID);
++	KUNIT_ASSERT_EQ(test,
++			t_ets_index(ctx, TC_ETS_REPLACE, T_OTHER_TCONT_INDEX),
++			0);
++	KUNIT_ASSERT_EQ(test, ctx->conduit_setup_tcs, 1);
++
++	rtnl_lock();
++	t_channel_take_over(test);
++	rtnl_unlock();
++	flush_work(&ctx->pdev->tc_work);
++	KUNIT_ASSERT_EQ(test, ctx->conduit_setup_tcs, 3);
++	t_ets_call_expect(test, 1, TC_ETS_DESTROY, T_TCONT_CHANNEL);
++	t_ets_call_expect(test, 2, TC_ETS_REPLACE, T_TCONT_CHANNEL);
++
++	KUNIT_EXPECT_EQ(test,
++			t_ets_index(ctx, TC_ETS_DESTROY, T_OTHER_TCONT_INDEX),
++			0);
++	KUNIT_ASSERT_EQ(test, ctx->conduit_setup_tcs, 4);
++	t_ets_call_expect(test, 3, TC_ETS_DESTROY, T_TCONT_CHANNEL);
++	t_ets_state_expect(test, tcont, true, true);
++}
++
++static void pon_ets_released_replace_first_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	t_ets_session_start(test);
++	pon_test_tcont_new(test, T_OTHER_TCONT_INDEX, T_OTHER_ALLOC_ID);
++
++	disable_work_sync(&ctx->pdev->tc_work);
++	t_channel_take_over(test);
++	KUNIT_EXPECT_EQ(test,
++			t_ets_index(ctx, TC_ETS_REPLACE, T_OTHER_TCONT_INDEX),
++			0);
++	enable_work(&ctx->pdev->tc_work);
++	pon_tc_rebind_sched(ctx->pdev);
++	flush_work(&ctx->pdev->tc_work);
++
+ 	KUNIT_ASSERT_EQ(test, ctx->conduit_setup_tcs, 2);
+ 	t_ets_call_expect(test, 1, TC_ETS_REPLACE, T_TCONT_CHANNEL);
+-	t_ets_state_expect(test, tcont, true, false);
++	KUNIT_EXPECT_EQ(test,
++			t_ets_index(ctx, TC_ETS_STATS, T_OTHER_TCONT_INDEX),
++			0);
++}
++
++static void pon_ets_moved_no_channel_test(struct kunit *test)
++{
++	struct pon_tcont *tcont = t_ets_session_start(test);
++	struct pon_test_ctx *ctx = test->priv;
++
++	t_tcont_move(ctx, tcont, T_OTHER_ALLOC_ID);
++	pon_tc_rebind_sched(ctx->pdev);
++	flush_work(&ctx->pdev->tc_work);
++
++	KUNIT_ASSERT_EQ(test, ctx->conduit_setup_tcs, 2);
++	t_ets_call_expect(test, 1, TC_ETS_DESTROY, T_TCONT_CHANNEL);
++	t_ets_state_expect(test, tcont, true, true);
+ }
+ 
+ static void pon_ets_session_popup_test(struct kunit *test)
+@@ -2732,6 +2845,13 @@ static struct kunit_case pon_conduit_tes
+ 	KUNIT_CASE_PARAM(pon_ets_session_end_test,
+ 			 t_session_end_state_gen_params),
+ 	KUNIT_CASE(pon_ets_session_same_channel_test),
++	KUNIT_CASE_PARAM(pon_ets_released_no_ets_test,
++			 t_channel_release_gen_params),
++	KUNIT_CASE_PARAM(pon_ets_released_next_ets_test,
++			 t_channel_release_gen_params),
++	KUNIT_CASE_PARAM(pon_ets_released_replace_first_test,
++			 t_channel_release_gen_params),
++	KUNIT_CASE(pon_ets_moved_no_channel_test),
+ 	KUNIT_CASE(pon_ets_session_popup_test),
+ 	KUNIT_CASE(pon_ets_session_unset_test),
+ 	KUNIT_CASE(pon_ets_no_conduit_test),

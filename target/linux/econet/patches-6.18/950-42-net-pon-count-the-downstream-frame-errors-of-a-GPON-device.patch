@@ -1,0 +1,339 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 14:00:00 +0100
+Subject: [PATCH] net: pon: count the downstream frame errors of a GPON device
+
+The signal fail and signal degrade alarms of ITU-T G.984.3 clause 11.1.2
+compare the bit error ratio of the downstream, which the ONU measures with
+the BIP field of each frame. tc-stats-get has no counter for it, so an OMCI
+daemon cannot raise the two alarms of the ANI-G for G-PON.
+
+Add the group gtc to the TC layer counters. It holds the downstream frames,
+the BIP errors in them, and the GEM headers with bit errors, those the HEC
+corrected and those it could not. The frames give the number of bits that
+the BIP errors relate to, without a clock in userspace.
+
+ITU-T G.988 has no entity for these counters, so they get a group of their
+own instead of the nearest XG-PON one.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/netlink/specs/pon.yaml | 47 ++++++++++++++++++++++++++--
+ Documentation/networking/pon.rst     | 15 ++++++---
+ include/net/pon/types.h              | 22 +++++++++++++
+ include/uapi/linux/pon.h             | 16 +++++++++-
+ net/pon/pon-nl-gen.c                 |  2 +-
+ net/pon/pon_nl.c                     | 22 +++++++++++--
+ net/pon/tests/nl.c                   |  8 ++++-
+ 7 files changed, 121 insertions(+), 11 deletions(-)
+
+--- a/Documentation/netlink/specs/pon.yaml
++++ b/Documentation/netlink/specs/pon.yaml
+@@ -153,7 +153,9 @@ definitions:
+       one holds the counters of one performance monitoring managed entity of
+       ITU-T G.988. The names are those of XG-PON. ITU-T G.988 has no such
+       entity for G.984 systems, so a device in the gpon mode reports its
+-      counters in the same groups, each one under the nearest name.
++      counters in the same groups, each one under the nearest name. The gtc
++      group holds the counters of the G-PON TC layer that have no XG-PON
++      counterpart.
+     entries:
+       -
+         name: xgtc
+@@ -168,6 +170,9 @@ definitions:
+         doc: |
+           XG-PON upstream management performance monitoring history data,
+           clause 9.2.17.
++      -
++        name: gtc
++        doc: G-PON TC layer of ITU-T G.984.3, no G.988 entity.
+ attribute-sets:
+   -
+     name: dev
+@@ -611,6 +616,13 @@ attribute-sets:
+           counts Encryption_Key (ITU-T G.984.3 clause 9.2.4).
+         type: nest
+         nested-attributes: ploam-us-stats
++      -
++        name: gtc
++        doc: |
++          The counters of the downstream GTC frames of ITU-T G.984.3 clause
++          8.1. A device in another mode than gpon leaves them out.
++        type: nest
++        nested-attributes: gtc-stats
+   -
+     name: xgtc-stats
+     attributes:
+@@ -763,6 +775,34 @@ attribute-sets:
+         doc: Sleep_Request messages sent, monotonic.
+         type: uint
+   -
++    name: gtc-stats
++    attributes:
++      -
++        name: rx-frames
++        doc: |
++          Downstream GTC frames received, monotonic. Each one is 125
++          microseconds and 38880 bytes long (ITU-T G.984.3 clause 8.1).
++        type: uint
++      -
++        name: bip-errors
++        doc: |
++          Bit errors that the BIP field of the downstream frames shows,
++          after FEC correction, monotonic. Each frame counts 0 to 8, one for
++          each bit that differs (ITU-T G.984.3 clause 8.1.3.4).
++        type: uint
++      -
++        name: gem-hec-corrected
++        doc: |
++          GEM headers whose bit errors the HEC corrected, monotonic (ITU-T
++          G.984.3 clause 8.3.1).
++        type: uint
++      -
++        name: gem-hec-uncorrectable
++        doc: |
++          GEM headers with more bit errors than the HEC corrects,
++          monotonic. The search for the GEM delineation counts here too.
++        type: uint
++  -
+     name: omci-stats
+     attributes:
+       -
+@@ -1202,7 +1242,9 @@ operations:
+         holds the header errors, the key errors, the XGEM totals and the
+         losses of downstream synchronization. The ploam-ds group counts the
+         downstream PLOAM messages by type. The ploam-us group counts the
+-        upstream ones. A counter that the device does not keep is absent. A
++        upstream ones. The gtc group holds the frames, the BIP errors and
++        the GEM header errors of a device in the gpon mode and belongs to no
++        such entity. A counter that the device does not keep is absent. A
+         group that holds no counter is absent too. There is no dump.
+         Enumerate the devices with dev-get.
+       attribute-set: tc-stats
+@@ -1217,6 +1259,7 @@ operations:
+             - xgtc
+             - ploam-ds
+             - ploam-us
++            - gtc
+         pre: pon-device-get-locked
+         post: pon-device-unlock
+     -
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -429,8 +429,8 @@ FEC, which a G-PON OLT turns on and off
+ 8.1.3.6.2, is not reported.
+ 
+ ``tc-stats-get`` returns the counters of the transmission convergence layer
+-of a device in three groups, one nest each. Each group holds the counters of
+-one performance monitoring entity of G.988. ``xgtc`` holds the HEC errors,
++of a device in four groups, one nest each. Three of them hold the counters of
++one performance monitoring entity of G.988 each. ``xgtc`` holds the HEC errors,
+ the key errors, the XGEM totals and the losses of downstream synchronization
+ (clause 9.2.15). ``ploam-ds`` counts the downstream PLOAM
+ messages by type (clause 9.2.16). ``ploam-us`` counts the upstream ones
+@@ -448,8 +448,15 @@ same groups and each counter takes the n
+ Extended_Burst_Length, ``rx-request-registration`` counts Request_Password and
+ ``rx-key-control`` counts Request_Key. In ``ploam-us``, ``tx-registration``
+ counts Password and ``tx-key-report`` counts Encryption_Key. ``xgtc`` holds the
+-losses of downstream synchronization. The BIP errors of G.984.3 clause 8.1.3.4
+-have no counter in this interface.
++losses of downstream synchronization.
++
++``gtc`` is the fourth group and belongs to a device in the GPON mode alone. It
++counts the downstream frames, the BIP errors in them (G.984.3 clause 8.1.3.4)
++and the GEM headers with bit errors, those the HEC corrected and those it could
++not (clause 8.3.1). A BIP error is one bit of the BIP field that differs, so a
++frame counts eight at most. A downstream frame is 38880 bytes long, so the BIP
++errors and the frames between two reads give the bit error ratio that the
++signal fail and signal degrade alarms of clause 11.1.2 compare.
+ 
+ ``omci-stats-get`` returns the counters of the OMCI channel of a device: the
+ PDUs in both directions, those dropped on the way to the owner, those that
+--- a/include/net/pon/types.h
++++ b/include/net/pon/types.h
+@@ -386,10 +386,31 @@ struct pon_ploam_us_stats {
+ };
+ 
+ /**
++ * struct pon_gtc_stats - counters of the downstream frames of a GPON device
++ * @rx_frames: downstream GTC frames received
++ * @bip_errors: bits of the BIP field that differ, 0 to 8 for each frame,
++ *		after FEC correction (ITU-T G.984.3 clause 8.1.3.4)
++ * @gem_hec_corrected: GEM headers whose bit errors the HEC corrected
++ * @gem_hec_uncorrectable: GEM headers with more bit errors than the HEC
++ *			   corrects
++ *
++ * @bip_errors over @rx_frames gives the bit error ratio of the signal fail
++ * and the signal degrade of ITU-T G.984.3 clause 11.1.2, so a driver counts
++ * both over the same time.
++ */
++struct pon_gtc_stats {
++	u64 rx_frames;
++	u64 bip_errors;
++	u64 gem_hec_corrected;
++	u64 gem_hec_uncorrectable;
++};
++
++/**
+  * struct pon_tc_stats - counters of the transmission convergence layer
+  * @xgtc: the counters of the TC layer itself
+  * @ploam_ds: the counters of the downstream management channel
+  * @ploam_us: the counters of the upstream management channel
++ * @gtc: the counters of the downstream frames of a GPON device
+  *
+  * Every member is a 64 bit total that never goes back. A member the driver
+  * does not keep stays PON_STAT_NOT_SET and the core leaves it out of the
+@@ -405,6 +426,7 @@ struct pon_tc_stats {
+ 	struct pon_xgtc_stats xgtc;
+ 	struct pon_ploam_ds_stats ploam_ds;
+ 	struct pon_ploam_us_stats ploam_us;
++	struct pon_gtc_stats gtc;
+ };
+ 
+ /**
+--- a/include/uapi/linux/pon.h
++++ b/include/uapi/linux/pon.h
+@@ -130,18 +130,21 @@ enum pon_alarm {
+  *   monitoring managed entity of ITU-T G.988. The names are those of XG-PON.
+  *   ITU-T G.988 has no such entity for G.984 systems, so a device in the gpon
+  *   mode reports its counters in the same groups, each one under the nearest
+- *   name.
++ *   name. The gtc group holds the counters of the G-PON TC layer that have no
++ *   XG-PON counterpart.
+  * @PON_TC_STATS_GROUP_XGTC: XG-PON TC performance monitoring history data,
+  *   clause 9.2.15.
+  * @PON_TC_STATS_GROUP_PLOAM_DS: XG-PON downstream management performance
+  *   monitoring history data, clause 9.2.16.
+  * @PON_TC_STATS_GROUP_PLOAM_US: XG-PON upstream management performance
+  *   monitoring history data, clause 9.2.17.
++ * @PON_TC_STATS_GROUP_GTC: G-PON TC layer of ITU-T G.984.3, no G.988 entity.
+  */
+ enum pon_tc_stats_group {
+ 	PON_TC_STATS_GROUP_XGTC,
+ 	PON_TC_STATS_GROUP_PLOAM_DS,
+ 	PON_TC_STATS_GROUP_PLOAM_US,
++	PON_TC_STATS_GROUP_GTC,
+ };
+ 
+ enum {
+@@ -248,6 +251,7 @@ enum {
+ 	PON_A_TC_STATS_XGTC,
+ 	PON_A_TC_STATS_PLOAM_DS,
+ 	PON_A_TC_STATS_PLOAM_US,
++	PON_A_TC_STATS_GTC,
+ 
+ 	__PON_A_TC_STATS_MAX,
+ 	PON_A_TC_STATS_MAX = (__PON_A_TC_STATS_MAX - 1)
+@@ -303,6 +307,16 @@ enum {
+ };
+ 
+ enum {
++	PON_A_GTC_STATS_RX_FRAMES = 1,
++	PON_A_GTC_STATS_BIP_ERRORS,
++	PON_A_GTC_STATS_GEM_HEC_CORRECTED,
++	PON_A_GTC_STATS_GEM_HEC_UNCORRECTABLE,
++
++	__PON_A_GTC_STATS_MAX,
++	PON_A_GTC_STATS_MAX = (__PON_A_GTC_STATS_MAX - 1)
++};
++
++enum {
+ 	PON_A_OMCI_STATS_DEV_ID = 1,
+ 	PON_A_OMCI_STATS_RX,
+ 	PON_A_OMCI_STATS_RX_DROPPED,
+--- a/net/pon/pon-nl-gen.c
++++ b/net/pon/pon-nl-gen.c
+@@ -153,7 +153,7 @@ static const struct nla_policy pon_fec_g
+ /* PON_CMD_TC_STATS_GET - do */
+ static const struct nla_policy pon_tc_stats_get_nl_policy[PON_A_TC_STATS_GROUPS + 1] = {
+ 	[PON_A_TC_STATS_DEV_ID] = NLA_POLICY_MIN(NLA_U32, 1),
+-	[PON_A_TC_STATS_GROUPS] = NLA_POLICY_MASK(NLA_U32, 0x7),
++	[PON_A_TC_STATS_GROUPS] = NLA_POLICY_MASK(NLA_U32, 0xf),
+ };
+ 
+ /* PON_CMD_OMCI_STATS_GET - do */
+--- a/net/pon/pon_nl.c
++++ b/net/pon/pon_nl.c
+@@ -29,6 +29,9 @@ static const char *const pon_nl_mode_nam
+ 	{ PON_A_PLOAM_US_STATS_##attr,					\
+ 	  offsetof(struct pon_ploam_us_stats, member) }
+ 
++#define PON_NL_GTC_STAT(attr, member)					\
++	{ PON_A_GTC_STATS_##attr, offsetof(struct pon_gtc_stats, member) }
++
+ struct pon_nl_stat {
+ 	u16 attr;
+ 	u16 offset;
+@@ -75,6 +78,13 @@ static const struct pon_nl_stat pon_nl_p
+ 	PON_NL_PLOAM_US_STAT(TX_SLEEP_REQUEST, tx_sleep_request),
+ };
+ 
++static const struct pon_nl_stat pon_nl_gtc_stats_map[] = {
++	PON_NL_GTC_STAT(RX_FRAMES, rx_frames),
++	PON_NL_GTC_STAT(BIP_ERRORS, bip_errors),
++	PON_NL_GTC_STAT(GEM_HEC_CORRECTED, gem_hec_corrected),
++	PON_NL_GTC_STAT(GEM_HEC_UNCORRECTABLE, gem_hec_uncorrectable),
++};
++
+ static const struct {
+ 	u8 group;
+ 	u16 attr;
+@@ -103,6 +113,13 @@ static const struct {
+ 		.map	= pon_nl_ploam_us_stats_map,
+ 		.count	= ARRAY_SIZE(pon_nl_ploam_us_stats_map),
+ 	},
++	{
++		.group	= PON_TC_STATS_GROUP_GTC,
++		.attr	= PON_A_TC_STATS_GTC,
++		.offset	= offsetof(struct pon_tc_stats, gtc),
++		.map	= pon_nl_gtc_stats_map,
++		.count	= ARRAY_SIZE(pon_nl_gtc_stats_map),
++	},
+ };
+ 
+ /**
+@@ -2109,8 +2126,9 @@ static int pon_nl_tc_group_fill(struct s
+  * performance monitoring history data of ITU-T G.988 clause 9.2.15, the
+  * XG-PON downstream management performance monitoring history data of
+  * clause 9.2.16 and the XG-PON upstream management performance monitoring
+- * history data of clause 9.2.17. The groups attribute of the request selects
+- * the groups. All of them are reported without it.
++ * history data of clause 9.2.17. The counters of the downstream frames of a
++ * GPON device make the fourth one. The groups attribute of the request
++ * selects the groups. All of them are reported without it.
+  *
+  * Context: Called with @pdev->lock held.
+  * Return: 0, the error of pon_nl_tc_stats_read(), or -EMSGSIZE when the
+--- a/net/pon/tests/nl.c
++++ b/net/pon/tests/nl.c
+@@ -34,7 +34,8 @@
+ 	(sizeof_field(struct pon_tc_stats, group) / sizeof(u64))
+ #define T_TC_GROUPS_ALL		(BIT(PON_TC_STATS_GROUP_XGTC) |		\
+ 				 BIT(PON_TC_STATS_GROUP_PLOAM_DS) |	\
+-				 BIT(PON_TC_STATS_GROUP_PLOAM_US))
++				 BIT(PON_TC_STATS_GROUP_PLOAM_US) |	\
++				 BIT(PON_TC_STATS_GROUP_GTC))
+ #define T_DUMP_GEMS		1000
+ #define T_OMCI_EXT_HDR_LEN	10
+ #define T_OMCI_EXT_CONTENTS	100
+@@ -1696,6 +1697,9 @@ static const struct {
+ 	{ PON_A_TC_STATS_PLOAM_US, PON_TC_STATS_GROUP_PLOAM_US,
+ 	  PON_A_PLOAM_US_STATS_MAX, offsetof(struct pon_tc_stats, ploam_us),
+ 	  T_TC_COUNT(ploam_us) },
++	{ PON_A_TC_STATS_GTC, PON_TC_STATS_GROUP_GTC, PON_A_GTC_STATS_MAX,
++	  offsetof(struct pon_tc_stats, gtc),
++	  T_TC_COUNT(gtc) },
+ };
+ 
+ static void t_tc_core_set(struct pon_test_ctx *ctx, struct pon_tc_stats *want)
+@@ -1764,8 +1768,10 @@ static void t_tc_stats_expect_groups(str
+ 	BUILD_BUG_ON(T_TC_COUNT(xgtc) != PON_A_XGTC_STATS_MAX);
+ 	BUILD_BUG_ON(T_TC_COUNT(ploam_ds) != PON_A_PLOAM_DS_STATS_MAX);
+ 	BUILD_BUG_ON(T_TC_COUNT(ploam_us) != PON_A_PLOAM_US_STATS_MAX);
++	BUILD_BUG_ON(T_TC_COUNT(gtc) != PON_A_GTC_STATS_MAX);
+ 	BUILD_BUG_ON((int)PON_A_PLOAM_DS_STATS_MAX > (int)PON_A_XGTC_STATS_MAX);
+ 	BUILD_BUG_ON((int)PON_A_PLOAM_US_STATS_MAX > (int)PON_A_XGTC_STATS_MAX);
++	BUILD_BUG_ON((int)PON_A_GTC_STATS_MAX > (int)PON_A_XGTC_STATS_MAX);
+ 
+ 	skb = t_msg(ctx, PON_CMD_TC_STATS_GET);
+ 	if (groups_set)

@@ -1,0 +1,279 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 09:09:42 +0100
+Subject: [PATCH] net: pon: offload the schedulers again after a new activation
+
+A driver releases the channels of all alloc-ids when the ONU drops out of
+its session, and it sends no tcont-dealloc event for them. The core keeps
+each scheduler marked as offloaded. pon_tc_alloc_bound() then skips it at
+the next tcont-alloc event. If the OLT assigns the alloc-ids in another
+order, an alloc-id gets another channel, its scheduler stays on the old one
+and tc still shows it as offloaded.
+
+Mark every kept scheduler as pending when the ONU enters O1, O2, O3 or O7,
+where it holds no alloc-id. The next tcont-alloc event offloads it to the
+channel that the T-CONT has then. Do not mark it in O4 and O6: a POPUP
+message takes the ONU from there to O5 with the channels it had, the driver
+reports no tcont-alloc event, and the scheduler would wait for ever.
+
+The driver must release the channels before it reports the state, and it
+must report tcont-alloc for every alloc-id it binds, the default one too.
+Correct the text that said that the default one comes without the event.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/networking/pon.rst |  18 ++++--
+ net/pon/pon.h                    |   1 +
+ net/pon/pon_state.c              |  13 +++-
+ net/pon/pon_tc.c                 |  11 ++++
+ net/pon/tests/conduit.c          | 108 +++++++++++++++++++++++++++++++
+ net/pon/tests/fixture.c          |   6 +-
+ net/pon/tests/pon_test.h         |   1 +
+ 7 files changed, 150 insertions(+), 8 deletions(-)
+
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -178,7 +178,8 @@ What the ONU does discard are the alloc-
+ them again over PLOAM once the ONU is back in O5 and the driver binds each one
+ to a transmit channel and reports ``tcont-alloc``. The default alloc-id, equal
+ to the ONU-ID, is not assigned by a message. The driver binds it with the
+-ONU-ID and it may carry user traffic as well as the OMCC. A GEM port whose
++ONU-ID and reports ``tcont-alloc`` for it too. It may carry user traffic as
++well as the OMCC. A GEM port whose
+ alloc-id has no channel yet is held and carries no traffic. The carrier of the
+ PON interfaces is up in O5 and O6 while at least one GEM port rides an alloc-id
+ that has a channel. On a MAC whose frames ride a conduit (see below) the
+@@ -489,9 +490,18 @@ it: not while it waits for an alloc-id o
+ refused the last change. The conduit refuses a change that would lower the
+ priority of the OMCI on the T-CONT of the default alloc-id (see the conduit
+ above). The qdisc layer offloads only to a device that advertises
+-``NETIF_F_HW_TC``, so the MAC driver sets it on the data interface. A new
+-activation needs none of it: the driver binds an alloc-id the OLT assigns again
+-to the channel it had, where the scheduler still is.
++``NETIF_F_HW_TC``, so the MAC driver sets it on the data interface.
++
++A new activation can bind an alloc-id to another channel. So every scheduler
++waits again once the ONU enters O1, O2, O3 or O7, where it holds no alloc-id.
++The core offloads it when the driver reports ``tcont-alloc`` for the alloc-id
++of its T-CONT. O4 and O6 change nothing, because a POPUP message can take the
++ONU back to O5 with the channels it had. This gives the driver two rules:
++
++- It releases the channel of every alloc-id before it reports O1, O2, O3 or O7.
++  It need not report ``tcont-dealloc`` for them.
++- It reports ``tcont-alloc`` for each alloc-id that it binds, also for the
++  default one and also when the alloc-id returns to the channel it had.
+ 
+ To take the scheduler off a T-CONT, replace it rather than delete it::
+ 
+--- a/net/pon/pon.h
++++ b/net/pon/pon.h
+@@ -208,6 +208,7 @@ int pon_offload_block_set(struct pon_dev
+ void pon_tc_rebind(struct pon_dev *pdev);
+ void pon_tc_alloc_bound(struct pon_dev *pdev, u32 alloc_id);
+ void pon_tc_alloc_unbound(struct pon_dev *pdev, u32 alloc_id);
++void pon_tc_session_ended(struct pon_dev *pdev);
+ void pon_tc_conduit_paired(struct pon_dev *pdev);
+ void pon_tc_tcont_release(struct pon_dev *pdev, struct pon_tcont *tcont);
+ void pon_tc_unload(struct pon_dev *pdev);
+--- a/net/pon/pon_state.c
++++ b/net/pon/pon_state.c
+@@ -168,8 +168,8 @@ static bool pon_dev_gem_bound(struct pon
+  * The carrier is up in O5 or O6 while a conduit that is up is paired with
+  * the instance and at least one GEM port rides a T-CONT that has a transmit
+  * channel, as the driver's tcont_channel callback answers. That includes
+- * the default alloc-id, which carries data too and which the driver binds
+- * without a tcont-alloc event. Without the callback a GEM port is enough.
++ * the default alloc-id, which carries data too. Without the callback a GEM
++ * port is enough.
+  * A MAC with a DMA of its own (own_dma in its capabilities) has no conduit
+  * and needs none. The GEM and the gem-mapper network devices follow the
+  * data interface.
+@@ -299,6 +299,12 @@ void pon_dev_omcc_update(struct pon_dev
+ }
+ EXPORT_SYMBOL_GPL(pon_dev_omcc_update);
+ 
++static bool pon_state_drops_alloc_ids(enum pon_ploam_state state)
++{
++	return state == PON_PLOAM_STATE_O1 || state == PON_PLOAM_STATE_O2 ||
++	       state == PON_PLOAM_STATE_O3 || state == PON_PLOAM_STATE_O7;
++}
++
+ /**
+  * pon_dev_state_report() - report the activation state the MAC reached
+  * @pdev:	PON device structure
+@@ -361,6 +367,9 @@ int pon_dev_state_report(struct pon_dev
+ 	}
+ 	pon_dev_lods_count(pdev, old, state);
+ 
++	if (pon_state_drops_alloc_ids(state))
++		pon_tc_session_ended(pdev);
++
+ 	pon_offload_flush_sched(pdev);
+ 
+ 	pon_dev_carrier_update(pdev);
+--- a/net/pon/pon_tc.c
++++ b/net/pon/pon_tc.c
+@@ -495,3 +495,14 @@ void pon_tc_alloc_unbound(struct pon_dev
+ 		if (tcont->cfg.alloc_id == alloc_id && tcont->ets_set)
+ 			tcont->ets_pending = true;
+ }
++
++void pon_tc_session_ended(struct pon_dev *pdev)
++{
++	struct pon_tcont *tcont;
++
++	lockdep_assert_held(&pdev->lock);
++
++	list_for_each_entry(tcont, &pdev->tconts, list)
++		if (tcont->ets_set)
++			tcont->ets_pending = true;
++}
+--- a/net/pon/tests/conduit.c
++++ b/net/pon/tests/conduit.c
+@@ -1215,6 +1215,109 @@ static void pon_ets_stats_test(struct ku
+ 	KUNIT_EXPECT_EQ(test, ctx->conduit_setup_tcs, 4);
+ }
+ 
++static const enum pon_ploam_state t_session_end_states[] = {
++	PON_PLOAM_STATE_O1,
++	PON_PLOAM_STATE_O2,
++	PON_PLOAM_STATE_O3,
++	PON_PLOAM_STATE_O7,
++};
++
++static void t_session_end_state_desc(const enum pon_ploam_state *state,
++				     char *desc)
++{
++	snprintf(desc, KUNIT_PARAM_DESC_SIZE, "O%u",
++		 *state - PON_PLOAM_STATE_O1 + 1);
++}
++
++KUNIT_ARRAY_PARAM(t_session_end_state, t_session_end_states,
++		  t_session_end_state_desc);
++
++static struct pon_tcont *t_ets_session_start(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct pon_tcont *tcont;
++
++	KUNIT_ASSERT_EQ(test, pon_test_conduit_register(test), 0);
++	tcont = pon_test_tcont_new(test, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	pon_test_activate(ctx);
++	pon_test_alloc_assign(ctx, T_TCONT_ALLOC_ID);
++	KUNIT_ASSERT_EQ(test, t_ets_tcont(ctx, TC_ETS_REPLACE), 0);
++	KUNIT_ASSERT_EQ(test, ctx->conduit_setup_tcs, 1);
++
++	return tcont;
++}
++
++static void pon_ets_session_end_test(struct kunit *test)
++{
++	const enum pon_ploam_state *state = test->param_value;
++	struct pon_tcont *tcont = t_ets_session_start(test);
++	struct pon_test_ctx *ctx = test->priv;
++
++	pon_test_alloc_drop_all(ctx);
++	pon_test_state_report(ctx, *state);
++	flush_work(&ctx->pdev->tc_work);
++	t_ets_state_expect(test, tcont, true, true);
++	KUNIT_EXPECT_EQ(test, t_ets_tcont(ctx, TC_ETS_STATS), -EOPNOTSUPP);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_setup_tcs, 1);
++
++	ctx->channel_shift = 1;
++	pon_test_alloc_assign(ctx, T_TCONT_ALLOC_ID);
++	flush_work(&ctx->pdev->tc_work);
++	KUNIT_ASSERT_EQ(test, ctx->conduit_setup_tcs, 3);
++	t_ets_call_expect(test, 1, TC_ETS_DESTROY, T_TCONT_CHANNEL);
++	t_ets_call_expect(test, 2, TC_ETS_REPLACE, T_TCONT_CHANNEL + 1);
++	t_ets_state_expect(test, tcont, true, false);
++	KUNIT_EXPECT_EQ(test, t_ets_tcont(ctx, TC_ETS_STATS), 0);
++}
++
++static void pon_ets_session_same_channel_test(struct kunit *test)
++{
++	struct pon_tcont *tcont = t_ets_session_start(test);
++	struct pon_test_ctx *ctx = test->priv;
++
++	pon_test_alloc_drop_all(ctx);
++	pon_test_state_report(ctx, PON_PLOAM_STATE_O1);
++	pon_test_activate(ctx);
++	pon_test_alloc_assign(ctx, T_TCONT_ALLOC_ID);
++	flush_work(&ctx->pdev->tc_work);
++
++	KUNIT_ASSERT_EQ(test, ctx->conduit_setup_tcs, 2);
++	t_ets_call_expect(test, 1, TC_ETS_REPLACE, T_TCONT_CHANNEL);
++	t_ets_state_expect(test, tcont, true, false);
++}
++
++static void pon_ets_session_popup_test(struct kunit *test)
++{
++	struct pon_tcont *tcont = t_ets_session_start(test);
++	struct pon_test_ctx *ctx = test->priv;
++
++	pon_test_state_report(ctx, PON_PLOAM_STATE_O6);
++	t_ets_state_expect(test, tcont, true, false);
++	pon_test_state_report(ctx, PON_PLOAM_STATE_O4);
++	t_ets_state_expect(test, tcont, true, false);
++	pon_test_state_report(ctx, PON_PLOAM_STATE_O5);
++	flush_work(&ctx->pdev->tc_work);
++
++	t_ets_state_expect(test, tcont, true, false);
++	KUNIT_EXPECT_EQ(test, t_ets_tcont(ctx, TC_ETS_STATS), 0);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_setup_tcs, 1);
++}
++
++static void pon_ets_session_unset_test(struct kunit *test)
++{
++	struct pon_tcont *tcont = t_ets_session_start(test);
++	struct pon_test_ctx *ctx = test->priv;
++
++	KUNIT_ASSERT_EQ(test, t_ets_tcont(ctx, TC_ETS_DESTROY), 0);
++	pon_test_alloc_drop_all(ctx);
++	pon_test_state_report(ctx, PON_PLOAM_STATE_O2);
++	t_ets_state_expect(test, tcont, false, false);
++
++	pon_test_alloc_assign(ctx, T_TCONT_ALLOC_ID);
++	flush_work(&ctx->pdev->tc_work);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_setup_tcs, 2);
++}
++
+ static void pon_ets_no_conduit_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -2603,6 +2706,11 @@ static struct kunit_case pon_conduit_tes
+ 	KUNIT_CASE(pon_ets_replace_refused_test),
+ 	KUNIT_CASE(pon_ets_stats_test),
+ 	KUNIT_CASE(pon_ets_conduit_errno_test),
++	KUNIT_CASE_PARAM(pon_ets_session_end_test,
++			 t_session_end_state_gen_params),
++	KUNIT_CASE(pon_ets_session_same_channel_test),
++	KUNIT_CASE(pon_ets_session_popup_test),
++	KUNIT_CASE(pon_ets_session_unset_test),
+ 	KUNIT_CASE(pon_ets_no_conduit_test),
+ 	KUNIT_CASE(pon_ets_conduit_replaced_test),
+ 	KUNIT_CASE(pon_offload_blocked_plain_test),
+--- a/net/pon/tests/fixture.c
++++ b/net/pon/tests/fixture.c
+@@ -123,8 +123,10 @@ static int pon_test_tcont_channel(struct
+ 
+ 	ctx->channel_reads++;
+ 
+-	return test_bit(cfg->alloc_id, ctx->bound) ? T_CHANNEL(cfg->alloc_id) :
+-						     -ENOLINK;
++	if (!test_bit(cfg->alloc_id, ctx->bound))
++		return -ENOLINK;
++
++	return T_CHANNEL(cfg->alloc_id) + ctx->channel_shift;
+ }
+ 
+ static int pon_test_gem_add(struct pon_dev *pdev, const struct pon_gem_cfg *cfg,
+--- a/net/pon/tests/pon_test.h
++++ b/net/pon/tests/pon_test.h
+@@ -66,6 +66,7 @@ struct pon_test_ctx {
+ 	int gem_add_err;
+ 	unsigned int channel_reads;
+ 	DECLARE_BITMAP(bound, PON_PLOAM_ALLOC_ID_MAX + 1);
++	unsigned int channel_shift;
+ 
+ 	unsigned int enables;
+ 	bool enable_on;

@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 09:09:41 +0100
+Subject: [PATCH] net: pon: hold no activation without a PON PCS
+
+pon_dev_session_end() withholds the link of the attached PCS from the
+driver. It has no effect on a driver without a PCS, as its kernel-doc says.
+It still arms the timer, so pon_dev_state_report() logs "no new activation
+for 5000 ms" when the ONU leaves O5, and the driver may start the next
+activation at once.
+
+Arm the timer only while a PCS is attached.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ net/pon/pon_pcs.c   |  3 ++-
+ net/pon/tests/pcs.c | 17 +++++++++++++++++
+ 2 files changed, 19 insertions(+), 1 deletion(-)
+
+--- a/net/pon/pon_pcs.c
++++ b/net/pon/pon_pcs.c
+@@ -269,7 +269,8 @@ void pon_dev_session_end(struct pon_dev
+ {
+ 	lockdep_assert_held(&pdev->lock);
+ 
+-	if (pdev->going_away || pdev->ploam != PON_PLOAM_STATE_O5)
++	if (pdev->going_away || !pdev->pcs ||
++	    pdev->ploam != PON_PLOAM_STATE_O5)
+ 		return;
+ 
+ 	pon_delayed_work_queue(pdev, &pdev->hold_work, PON_SESSION_HOLD);
+--- a/net/pon/tests/pcs.c
++++ b/net/pon/tests/pcs.c
+@@ -958,6 +958,22 @@ static void pon_pcs_hold_driver_test(str
+ 	KUNIT_EXPECT_TRUE(test, ctx->pcs_log[1]);
+ }
+ 
++static void pon_pcs_hold_no_pcs_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	KUNIT_ASSERT_EQ(test, t_enable(ctx, 1), 0);
++	pon_test_activate(ctx);
++	KUNIT_ASSERT_EQ(test, pon_test_state(ctx), PON_PLOAM_STATE_O5);
++
++	t_session_end(ctx);
++	KUNIT_EXPECT_FALSE(test, t_hold(ctx));
++
++	t_pcs_attach(ctx);
++	t_session_end(ctx);
++	KUNIT_EXPECT_TRUE(test, t_hold(ctx));
++}
++
+ static void pon_pcs_hold_unregister_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -1043,6 +1059,7 @@ static struct kunit_case pon_pcs_test_ca
+ 	KUNIT_CASE(pon_pcs_hold_repeat_test),
+ 	KUNIT_CASE(pon_pcs_hold_enable_in_o5_test),
+ 	KUNIT_CASE(pon_pcs_hold_driver_test),
++	KUNIT_CASE(pon_pcs_hold_no_pcs_test),
+ 	KUNIT_CASE(pon_pcs_hold_unregister_test),
+ 	KUNIT_CASE(pon_pcs_enable_twice_test),
+ 	KUNIT_CASE(pon_pcs_enable_twice_o2_test),

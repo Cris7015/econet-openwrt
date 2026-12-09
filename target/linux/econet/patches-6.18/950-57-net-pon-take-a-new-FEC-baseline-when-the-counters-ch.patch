@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 09:09:41 +0100
+Subject: [PATCH] net: pon: take a new FEC baseline when the counters change
+ their source
+
+The FEC totals grow by the difference of two readings. The readings come
+from the attached PON PCS, or from the driver's fec_stats callback without
+one. After an attach or a detach the next reading comes from other
+counters, and the difference has no meaning. If the new counter is smaller
+than the last reading, the unsigned difference adds almost 2^32 to the
+total.
+
+Take the first reading of the new source as the baseline. A present KUnit
+case expected the difference between the driver's counter and the counter
+of the PCS after a detach; it now expects the total to stay.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/networking/pon.rst |  4 +++-
+ include/net/pon/types.h          |  4 ++--
+ net/pon/pon_pcs.c                |  3 +++
+ net/pon/pon_state.c              |  8 ++++----
+ net/pon/tests/pcs.c              | 30 +++++++++++++++++++++++++++++-
+ 5 files changed, 41 insertions(+), 8 deletions(-)
+
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -502,7 +502,9 @@ from it.
+ 
+ ``fec-get`` returns the FEC totals of a device, folded to 64 bits from
+ whatever width the PHY latches. The core folds them every ten seconds, so a
+-reader needs no fixed read interval. They belong to the device and not to a
++reader needs no fixed read interval. The first reading after a PON PCS is
++attached or detached is a new baseline and adds nothing to the totals, because
++the counters are those of another source. They belong to the device and not to a
+ GEM port, which is why they are a separate operation with no dump. Enumerate
+ the devices with ``dev-get``. The same totals reach ``ethtool --show-fec`` on
+ the data interface as corrected and uncorrectable blocks, beside the encoding
+--- a/include/net/pon/types.h
++++ b/include/net/pon/types.h
+@@ -275,8 +275,8 @@ struct pon_fec_stats {
+  * @total_codewords: see struct pon_fec_stats
+  * @seconds: see struct pon_fec_stats
+  * @last: the counters as the driver last reported them
+- * @rebase: take the next reading as the baseline and add nothing, set only
+- *	    when the device is created
++ * @rebase: take the next reading as the baseline and add nothing, set when
++ *	    the device is created and when a PON PCS is attached or detached
+  */
+ struct pon_fec_totals {
+ 	u64 corrected_bytes;
+--- a/net/pon/pon_pcs.c
++++ b/net/pon/pon_pcs.c
+@@ -363,6 +363,7 @@ int pon_dev_pcs_attach(struct pon_dev *p
+ 		pdev->pcs = pcs;
+ 		pdev->pcs_up = false;
+ 		atomic_set(&pdev->pcs_failed, 0);
++		pdev->fec.rebase = true;
+ 		pon_fec_start(pdev);
+ 	}
+ 	mutex_unlock(&pdev->lock);
+@@ -394,6 +395,8 @@ void pon_dev_pcs_detach(struct pon_dev *
+ 	pcs = pdev->pcs;
+ 	pdev->pcs = NULL;
+ 	pdev->pcs_up = false;
++	if (pcs)
++		pdev->fec.rebase = true;
+ 	mutex_unlock(&pdev->lock);
+ 	if (pcs)
+ 		RCU_INIT_POINTER(pcs->pdev, NULL);
+--- a/net/pon/pon_state.c
++++ b/net/pon/pon_state.c
+@@ -423,10 +423,10 @@ EXPORT_SYMBOL_GPL(pon_dev_event);
+  * 9.2.9.
+  *
+  * The driver keeps the counters continuous across activation edges, so a
+- * counter that went backwards wrapped. @pdev->fec.rebase, set only when the
+- * device is created, takes the first reading as the baseline and adds
+- * nothing, so the totals start at zero rather than at whatever the hardware
+- * happens to hold.
++ * counter that went backwards wrapped. @pdev->fec.rebase, set when the device
++ * is created and when a PON PCS is attached or detached, takes the first
++ * reading as the baseline and adds nothing, so the totals do not take in
++ * whatever the hardware happens to hold.
+  *
+  * The counters come from the attached PON PCS when there is one and from the
+  * driver's fec_stats callback otherwise.
+--- a/net/pon/tests/pcs.c
++++ b/net/pon/tests/pcs.c
+@@ -448,7 +448,34 @@ static void pon_pcs_fec_test(struct kuni
+ 	pon_dev_fec_stats(ctx->pdev, &stats);
+ 	KUNIT_EXPECT_EQ(test, tpcs->fec_reads, 2);
+ 	KUNIT_EXPECT_EQ(test, stats.corrected_blocks.total,
+-			T_FEC_DRIVER - T_FEC_BASE);
++			T_FEC_CORRECTED - T_FEC_BASE);
++
++	ctx->fec.corrected_codewords = T_FEC_DRIVER + 1;
++	pon_dev_fec_stats(ctx->pdev, &stats);
++	KUNIT_EXPECT_EQ(test, stats.corrected_blocks.total,
++			T_FEC_CORRECTED - T_FEC_BASE + 1);
++}
++
++static void pon_pcs_fec_attach_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct ethtool_fec_stats stats = {};
++	struct t_pcs *tpcs = t_pcs_of(ctx);
++
++	ctx->fec.corrected_codewords = T_FEC_DRIVER;
++	pon_dev_fec_stats(ctx->pdev, &stats);
++	KUNIT_EXPECT_EQ(test, stats.corrected_blocks.total, 0);
++
++	t_pcs_attach(ctx);
++	tpcs->fec.corrected_codewords = T_FEC_BASE;
++	pon_dev_fec_stats(ctx->pdev, &stats);
++	KUNIT_EXPECT_EQ(test, tpcs->fec_reads, 1);
++	KUNIT_EXPECT_EQ(test, stats.corrected_blocks.total, 0);
++
++	tpcs->fec.corrected_codewords = T_FEC_CORRECTED;
++	pon_dev_fec_stats(ctx->pdev, &stats);
++	KUNIT_EXPECT_EQ(test, stats.corrected_blocks.total,
++			T_FEC_CORRECTED - T_FEC_BASE);
+ }
+ 
+ static void t_mode_set(struct pon_test_ctx *ctx, enum pon_mode mode)
+@@ -996,6 +1023,7 @@ static struct kunit_case pon_pcs_test_ca
+ 	KUNIT_CASE(pon_pcs_repeat_test),
+ 	KUNIT_CASE(pon_pcs_lods_test),
+ 	KUNIT_CASE(pon_pcs_fec_test),
++	KUNIT_CASE(pon_pcs_fec_attach_test),
+ 	KUNIT_CASE(pon_pcs_fec_param_gpon_test),
+ 	KUNIT_CASE(pon_pcs_bip_errors_test),
+ 	KUNIT_CASE(pon_pcs_bip_errors_no_op_test),

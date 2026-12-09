@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 08:23:22 +0100
+Subject: [PATCH] net: pon: know the PON-ID message of a G-PON
+
+An OLT that maintains a PON-ID broadcasts the message PON-ID of Annex C
+of ITU-T G.984.3 about once per second. The codec answered -EOPNOTSUPP,
+so a driver could not tell the message from an unknown one.
+
+Add the identifier and accept the message. The codec does not read its
+data, because no driver uses it.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ include/net/pon/gpon_ploam.h     | 14 ++++++++------
+ include/net/pon/gpon_ploam_msg.h |  8 +++++---
+ net/pon/pon_gpon_ploam_msg.c     |  8 +++++---
+ net/pon/tests/gpon_ploam_msg.c   |  4 +++-
+ 4 files changed, 21 insertions(+), 13 deletions(-)
+
+--- a/include/net/pon/gpon_ploam.h
++++ b/include/net/pon/gpon_ploam.h
+@@ -14,14 +14,14 @@
+  * same message names and identifiers other layouts and other meanings, so the
+  * two headers share no enumeration and no constant.
+  *
+- * It holds the message identifiers of clauses 9.2.3 and 9.2.4, the ONU-ID
++ * It holds the message identifiers of clauses 9.2.3, 9.2.4 and C.2, the ONU-ID
+  * values of Table 5-1, the Alloc-ID values of Table 5-2, the GEM Port-ID
+  * range of clause 5.5.5, the codes of the message fields, the field lengths
+  * and the timers of clause 10.2.1.
+  *
+- * The messages of Annex C (PON-ID), Annex D (Swift_POPUP and
+- * Ranging_Adjustment) and Annex E (Sleep_Allow and Sleep_Request) of G.984.3
+- * are optional and have no value here.
++ * The messages of Annex D (Swift_POPUP and Ranging_Adjustment) and Annex E
++ * (Sleep_Allow and Sleep_Request) of G.984.3 are optional and have no value
++ * here.
+  *
+  * This header is kernel internal, as <net/pon/ploam.h> is.
+  */
+@@ -46,9 +46,10 @@
+  * @PON_GPON_PLOAM_DOWN_BER_INTERVAL: BER Interval
+  * @PON_GPON_PLOAM_DOWN_KEY_SWITCHING_TIME: Key_Switching_Time
+  * @PON_GPON_PLOAM_DOWN_EXTENDED_BURST_LENGTH: Extended_Burst_Length
++ * @PON_GPON_PLOAM_DOWN_PON_ID: PON-ID
+  *
+- * ITU-T G.984.3 clause 9.2.3. The identifiers 0x02 and 0x07 belong to
+- * deprecated messages that an ONU ignores.
++ * ITU-T G.984.3 clause 9.2.3 and clause C.2 for PON-ID. The identifiers 0x02
++ * and 0x07 belong to deprecated messages that an ONU ignores.
+  */
+ enum pon_gpon_ploam_down_id {
+ 	PON_GPON_PLOAM_DOWN_UPSTREAM_OVERHEAD		= 0x01,
+@@ -69,6 +70,7 @@ enum pon_gpon_ploam_down_id {
+ 	PON_GPON_PLOAM_DOWN_BER_INTERVAL		= 0x12,
+ 	PON_GPON_PLOAM_DOWN_KEY_SWITCHING_TIME		= 0x13,
+ 	PON_GPON_PLOAM_DOWN_EXTENDED_BURST_LENGTH	= 0x14,
++	PON_GPON_PLOAM_DOWN_PON_ID			= 0x15,
+ };
+ 
+ /**
+--- a/include/net/pon/gpon_ploam_msg.h
++++ b/include/net/pon/gpon_ploam_msg.h
+@@ -20,8 +20,9 @@
+  * CRC-8 that a MAC usually adds and checks in hardware, so the codec leaves
+  * it out. pon_gpon_ploam_crc() computes it for a MAC that does not.
+  *
+- * The codec knows the messages of clauses 9.2.3 and 9.2.4 and none of the
+- * optional ones of Annex C, Annex D and Annex E of G.984.3.
++ * The codec knows the messages of clauses 9.2.3 and 9.2.4 and the identifier
++ * of the optional PON-ID message of Annex C. It knows none of the optional
++ * ones of Annex D and Annex E of G.984.3.
+  */
+ 
+ #define PON_GPON_PLOAM_DATA_LEN		10
+@@ -320,7 +321,8 @@ struct pon_gpon_ploam_burst_length {
+  * @burst_length: Extended_Burst_Length data
+  *
+  * ITU-T G.984.3 clause 9.2.3. Deactivate_ONU-ID, Request_Password, No
+- * message, POPUP, Request_Key and Physical_Equipment_Error have no data.
++ * message, POPUP, Request_Key and Physical_Equipment_Error have no data. The
++ * data of PON-ID is not read.
+  */
+ struct pon_gpon_ploam_down {
+ 	u8 onu_id;
+--- a/net/pon/pon_gpon_ploam_msg.c
++++ b/net/pon/pon_gpon_ploam_msg.c
+@@ -417,15 +417,16 @@ EXPORT_SYMBOL_GPL(pon_gpon_ploam_up_buil
+  * Configure_Port-ID, clause 9.2.3.15 for Physical_Equipment_Error, clause
+  * 9.2.3.16 for Change_Power_Level, clause 9.2.3.17 for PST, clause 9.2.3.18
+  * for BER Interval, clause 9.2.3.19 for Key_Switching_Time and clause
+- * 9.2.3.20 for Extended_Burst_Length.
++ * 9.2.3.20 for Extended_Burst_Length. Of PON-ID, clause C.2, only the header
++ * is read.
+  *
+  * The core does not call it. A PON MAC driver that runs the activation of a
+  * G-PON in software needs it to read what the OLT sent.
+  *
+  * Return: 0, -ENOSPC for a short buffer, or -EOPNOTSUPP for a message the
+  * codec does not decode, which a caller may count and ignore. The
+- * deprecated identifiers 0x02 and 0x07 and the optional messages of Annex C,
+- * Annex D and Annex E are among those. After -EOPNOTSUPP, @msg->onu_id and
++ * deprecated identifiers 0x02 and 0x07 and the optional messages of Annex D
++ * and Annex E are among those. After -EOPNOTSUPP, @msg->onu_id and
+  * @msg->msg_id are valid. After -ENOSPC, @msg is not written.
+  */
+ int pon_gpon_ploam_down_parse(const void *buf, size_t len,
+@@ -580,6 +581,7 @@ int pon_gpon_ploam_down_parse(const void
+ 	case PON_GPON_PLOAM_DOWN_POPUP:
+ 	case PON_GPON_PLOAM_DOWN_REQUEST_KEY:
+ 	case PON_GPON_PLOAM_DOWN_PEE:
++	case PON_GPON_PLOAM_DOWN_PON_ID:
+ 		return 0;
+ 
+ 	default:
+--- a/net/pon/tests/gpon_ploam_msg.c
++++ b/net/pon/tests/gpon_ploam_msg.c
+@@ -66,6 +66,7 @@ static const struct t_down_empty t_down_
+ 	{ "POPUP", PON_GPON_PLOAM_DOWN_POPUP },
+ 	{ "Request_Key", PON_GPON_PLOAM_DOWN_REQUEST_KEY },
+ 	{ "Physical_Equipment_Error", PON_GPON_PLOAM_DOWN_PEE },
++	{ "PON-ID", PON_GPON_PLOAM_DOWN_PON_ID },
+ };
+ 
+ static void t_crc_vector_desc(const struct t_crc_vector *vector, char *desc)
+@@ -166,6 +167,7 @@ static void pon_gpon_ploam_ids_9_2_test(
+ 	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_DOWN_BER_INTERVAL, 18);
+ 	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_DOWN_KEY_SWITCHING_TIME, 19);
+ 	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_DOWN_EXTENDED_BURST_LENGTH, 20);
++	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_DOWN_PON_ID, 21);
+ 
+ 	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_UP_SERIAL_NUMBER, 1);
+ 	KUNIT_EXPECT_EQ(test, PON_GPON_PLOAM_UP_PASSWORD, 2);
+@@ -447,7 +449,7 @@ static void pon_gpon_ploam_down_refusal_
+ {
+ 	static const u8 ids[] = {
+ 		0x00, 0x02, 0x07,
+-		PON_GPON_PLOAM_DOWN_EXTENDED_BURST_LENGTH + 1, 0xff,
++		PON_GPON_PLOAM_DOWN_PON_ID + 1, 0xff,
+ 	};
+ 	u8 body[PON_GPON_PLOAM_BODY_LEN] = { T_ONU_ID };
+ 	struct pon_gpon_ploam_down down;
