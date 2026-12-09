@@ -1,0 +1,435 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 09:15:20 +0100
+Subject: [PATCH] omcid: remove the drops of a lock that an earlier process
+ left
+
+omcid can end after it dropped the frames of the GEM network devices for a
+lock of the ONU, and before it removed these devices. If the OLT then
+provisioned the ONU without a MIB reset, the drop filters stayed on the GEM
+devices and no user frame passed. The run that opens the subscriber side
+now removes them, and so does each later run without a lock of the ONU.
+While the side is closed they stay, as the lock of the OLT can still hold.
+All other filters of an earlier process stay until a MIB reset, as before:
+they can be the VLAN rules of a service that the MIB of the new process
+does not hold yet.
+
+`traffic_dropped` stayed true from a lock of the VEIP when the OLT then
+locked the ONU and the kernel read of that run failed. The GEM devices had
+no drops at that time. The field is now false after a failed read.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/README.md         |  10 +-
+ omcid/apply/apply.c     |  32 ++++++-
+ omcid/apply/tcrules.c   |  21 ++++-
+ omcid/apply/tcrules.h   |   1 +
+ omcid/test/test_apply.c | 197 +++++++++++++++++++++++++++++++++++++++-
+ 5 files changed, 247 insertions(+), 14 deletions(-)
+
+diff --git a/omcid/README.md b/omcid/README.md
+index dee65ba..ee8cb0b 100644
+--- a/omcid/README.md
++++ b/omcid/README.md
+@@ -1019,8 +1019,9 @@ end of the wait. The `held` counter of `status` counts the runs that this
+ wait, or a link outside O5, held back.
+ 
+ A lock does not wait here either. When the OLT locks the ONU-G or the VEIP, the
+-drop filters and the offload block come at once, and all other changes wait. A later unlock takes effect at the end of the wait. A lock of a UNI port
+-waits with the other changes.
++drop filters and the offload block come at once, and all other changes wait. A
++later unlock takes effect at the end of the wait. A lock of a UNI port waits with
++the other changes.
+ 
+ `ubus call omci audit` also answers during this wait. It can then report
+ mismatches that the next run removes.
+@@ -1093,8 +1094,9 @@ kernel refuses one of them.
+ `traffic_dropped` in the same table is true only while every drop filter is in place:
+ for a closed subscriber side and a lock of the VEIP those of `pon0`, for a lock of
+ the ONU those of the GEM devices too. It turns false when a run starts to remove
+-them. It can be true without a lock in the MIB: the drops of an earlier lock stand
+-until the OLT provisioned the ONU after a MIB reset.
++them, and while omcid cannot read the kernel. It can be true without a lock in the
++MIB: the drops of an earlier lock stand until the OLT provisioned the ONU after a
++MIB reset.
+ 
+ omcid keeps no MIB over a restart, so at its start it does not know whether the
+ OLT locks the service. It closes the subscriber side: `pon0` drops all frames in
+diff --git a/omcid/apply/apply.c b/omcid/apply/apply.c
+index 61665c8..ba070ab 100644
+--- a/omcid/apply/apply.c
++++ b/omcid/apply/apply.c
+@@ -14,6 +14,7 @@ static_assert(MODEL_TCONT_MAX <= OA_QDISC_SEEN_MAX,
+ 	      "the tc dump must report the qdisc of every T-CONT index");
+ 
+ static struct tc_filters no_filters;
++static struct tc_filters lock_filters;
+ 
+ /**
+  * observed_tcont - note a T-CONT of the dump
+@@ -1006,6 +1007,11 @@ static int filters_install(struct omcid *onu, unsigned int ifindex,
+ 			   struct tc_filters *fs, struct oa_tc_observed *tc);
+ static bool filter_observed(struct oa_tc_observed *tc,
+ 			    const struct oa_filter *filter);
++static bool filter_seen_omcid(const struct oa_filter_seen *seen);
++static const struct oa_filter *filter_desired(struct tc_filters *fs,
++					      const struct oa_filter_seen *seen);
++static int filter_delete(struct omcid *onu, unsigned int ifindex,
++			 struct oa_filter_seen *seen);
+ 
+ static int clsact_add(struct omcid *onu, unsigned int ifindex,
+ 		      const char *what)
+@@ -1051,6 +1057,25 @@ static int gem_devices_drop(struct omcid *onu)
+ 	return errors;
+ }
+ 
++static int lock_drops_prune(struct omcid *onu, const struct oa_link *link)
++{
++	struct oa_tc_observed *tc = &onu->apply.port_tc;
++	unsigned int i;
++	int errors = 0;
++
++	if (onu->apply.closed)
++		return 0;
++	for (i = 0; i < tc->n_filters; i++) {
++		struct oa_filter_seen *seen = &tc->filters[i];
++
++		if (!filter_seen_omcid(seen) ||
++		    !filter_desired(&lock_filters, seen))
++			continue;
++		errors += filter_delete(onu, link->ifindex, seen);
++	}
++	return errors;
++}
++
+ /**
+  * ports_tc - the filters of the subscriber ports and GEM network devices
+  * @onu: the daemon
+@@ -1059,7 +1084,8 @@ static int gem_devices_drop(struct omcid *onu)
+  * the MIB reset armed the deletes, it also loses the other filters with
+  * the cookie of omcid. Its clsact and the filters without the cookie stay,
+  * as other users may own them. A GEM network device keeps its filters while
+- * the ONU is locked.
++ * the ONU is locked. Without that lock, and once the subscriber side is open,
++ * it also loses the drop filters of a lock that an earlier process installed.
+  *
+  * Return: the number of failed operations.
+  */
+@@ -1084,6 +1110,7 @@ static int ports_tc(struct omcid *onu)
+ 		}
+ 		errors += filters_commit(onu, link->ifindex, &dev->filters, tc,
+ 					 apply->armed);
++		errors += lock_drops_prune(onu, link);
+ 	}
+ 	for (i = 0; i < links->n; i++) {
+ 		const struct oa_link *link = &links->l[i];
+@@ -1096,6 +1123,7 @@ static int ports_tc(struct omcid *onu)
+ 			continue;
+ 		errors += filters_commit(onu, link->ifindex, &no_filters, tc,
+ 					 apply->armed);
++		errors += lock_drops_prune(onu, link);
+ 	}
+ 	return errors;
+ }
+@@ -2407,6 +2435,7 @@ int apply_run(struct omcid *onu)
+ 	if (!apply->settling && !held)
+ 		limits_check(apply);
+ 	if (observe(onu)) {
++		apply->traffic_dropped = false;
+ 		errors = -1;
+ 		goto retry;
+ 	}
+@@ -2659,6 +2688,7 @@ int apply_init(struct omcid *onu)
+ 	struct apply *apply = &onu->apply;
+ 
+ 	memset(apply, 0, sizeof(*apply));
++	tcrules_lock_compile(&lock_filters);
+ 	apply->run = ob_timer_new(run_cb, onu);
+ 	apply->retry = ob_timer_new(retry_cb, onu);
+ 	apply->audit = ob_timer_new(audit_cb, onu);
+diff --git a/omcid/apply/tcrules.c b/omcid/apply/tcrules.c
+index 0b27da6..1671cee 100644
+--- a/omcid/apply/tcrules.c
++++ b/omcid/apply/tcrules.c
+@@ -2770,6 +2770,21 @@ static const struct model_mac_filter *veip_mac_of(const struct desired *des)
+ 	return NULL;
+ }
+ 
++/**
++ * tcrules_lock_compile - the drop filters of a lock
++ * @out: the filters, overwritten
++ *
++ * The first chain of each direction drops every frame.
++ */
++void tcrules_lock_compile(struct tc_filters *out)
++{
++	memset(out, 0, sizeof(*out));
++	every_frame(out, OA_EGRESS, TC_CHAIN_UNI, TC_PRIO_LOCK, OA_CTL_DROP, 0);
++	every_frame(out, OA_INGRESS, TC_CHAIN_DS_POLICE, TC_PRIO_LOCK,
++		    OA_CTL_DROP, 0);
++	handles_set(out);
++}
++
+ /**
+  * tcrules_compile - the tc filters of the desired state
+  * @des: the desired state
+@@ -2800,11 +2815,7 @@ void tcrules_compile(const struct desired *des, struct tc_filters *out)
+ 
+ 	memset(out, 0, sizeof(*out));
+ 	if (des->veip_locked) {
+-		every_frame(out, OA_EGRESS, TC_CHAIN_UNI, TC_PRIO_LOCK,
+-			    OA_CTL_DROP, 0);
+-		every_frame(out, OA_INGRESS, TC_CHAIN_DS_POLICE, TC_PRIO_LOCK,
+-			    OA_CTL_DROP, 0);
+-		handles_set(out);
++		tcrules_lock_compile(out);
+ 		return;
+ 	}
+ 	vlan_compile(out, &des->uni_vlan, TC_CHAIN_UNI, uni_next,
+diff --git a/omcid/apply/tcrules.h b/omcid/apply/tcrules.h
+index 826f7fb..53fae78 100644
+--- a/omcid/apply/tcrules.h
++++ b/omcid/apply/tcrules.h
+@@ -128,6 +128,7 @@ struct tc_plan {
+ };
+ 
+ bool tcrules_vlan_effective(const struct model_vlan *vlan);
++void tcrules_lock_compile(struct tc_filters *out);
+ void tcrules_compile(const struct desired *des, struct tc_filters *out);
+ void tcrules_devices_compile(const struct desired *des, struct tc_plan *plan);
+ void tcrules_plan_free(struct tc_plan *plan);
+diff --git a/omcid/test/test_apply.c b/omcid/test/test_apply.c
+index 1aaa2bb..e71c499 100644
+--- a/omcid/test/test_apply.c
++++ b/omcid/test/test_apply.c
+@@ -1229,7 +1229,7 @@ static bool t_link_any(const struct oa_link *link, void *priv)
+ 	return true;
+ }
+ 
+-static bool t_device_drops(const char *name)
++static unsigned int t_lock_filters(const char *name)
+ {
+ 	const struct oa_link *link;
+ 	struct oa_tc_observed seen;
+@@ -1238,12 +1238,18 @@ static bool t_device_drops(const char *name)
+ 	CHECK_EQ(oa_links_dump(&onu.rtnl, t_link_any, NULL, &t_links), 0);
+ 	link = rtnl_link_find(&t_links, name);
+ 	if (!link)
+-		return false;
++		return 0;
+ 	CHECK_EQ(oa_tc_observe(&onu.rtnl, link->ifindex, &seen), 0);
+ 	for (i = 0; i < seen.n_filters; i++)
+ 		drops += !seen.filters[i].chain &&
+-			 seen.filters[i].prio == TC_PRIO_LOCK;
+-	return drops == 2;
++			 seen.filters[i].prio == TC_PRIO_LOCK &&
++			 seen.filters[i].cookie_len;
++	return drops;
++}
++
++static bool t_device_drops(const char *name)
++{
++	return t_lock_filters(name) == 2;
+ }
+ 
+ static void t_lock_set(uint16_t class_id, uint16_t instance, uint8_t attr_no)
+@@ -1336,6 +1342,183 @@ static void test_lock_onu_after_veip(void)
+ 	mib_clear(fx_mib);
+ }
+ 
++static void t_process_restart(void)
++{
++	uint32_t ifindex = onu.pon.caps.ifindex;
++
++	apply_done(&onu);
++	mib_clear(fx_mib);
++	memset(&onu, 0, sizeof(onu));
++	onu.pon.caps.ifindex = ifindex;
++	onu.pon.caps.present = true;
++	onu.cfg = fx_cfg;
++	fx_mib = &onu.omci.mib;
++	apply_init(&onu);
++	onu.operational = true;
++	CHECK(!onu.apply.armed);
++}
++
++static void test_lock_onu_restart(bool provisioned)
++{
++	static const struct oa_filter_seen earlier[] = {
++		{ OA_INGRESS, 7, TC_PRIO_LOCK, 0x12350001, true, TC_COOKIE_LEN,
++		  TC_COOKIE },
++		{ OA_INGRESS, 0, 0x7779, 0x12350002, true, TC_COOKIE_LEN,
++		  TC_COOKIE },
++	};
++	static const struct oa_filter_seen multicast = {
++		OA_INGRESS, 0, TC_PRIO_MCAST, 0x12350003, true, TC_COOKIE_LEN,
++		TC_COOKIE
++	};
++	static const struct oa_filter_seen other = {
++		OA_INGRESS, 0, 0x0001, 0x12340001, true
++	};
++	const struct oa_link *link;
++	unsigned int lan1;
++
++	setup();
++	lan1 = fake.links[1].ifindex;
++	CHECK_EQ(fake_filter_add(lan1, &multicast), 0);
++	sfu_fill();
++	CHECK_EQ(apply_run(&onu), 0);
++	t_lock_set(ME_CLASS_ONU_G, 0, ONU_G_ADMIN_STATE);
++	fake_timer_fire(onu.apply.run);
++	CHECK(t_device_drops("gem3000"));
++	link = rtnl_link_find(&t_links, "gem3000");
++	CHECK_EQ(fake_filter_add(link->ifindex, &earlier[0]), 0);
++	CHECK_EQ(fake_filter_add(link->ifindex, &earlier[1]), 0);
++	CHECK_EQ(fake_filter_add(link->ifindex, &other), 0);
++
++	t_process_restart();
++	if (provisioned)
++		sfu_fill();
++	else
++		mib_init(fx_mib);
++	fake.fail_next[FAKE_OP_FILTER_DEL] = -EINVAL;
++	CHECK(apply_run(&onu) > 0);
++	CHECK(fake_timer_armed(onu.apply.retry));
++	fake_timer_fire(onu.apply.retry);
++	CHECK(!fake_timer_armed(onu.apply.retry));
++	CHECK_EQ(t_lock_filters("gem3000"), 0);
++	CHECK(fake_filter_find(link->ifindex, &earlier[0]));
++	CHECK(fake_filter_find(link->ifindex, &earlier[1]));
++	CHECK(fake_filter_find(link->ifindex, &other));
++	CHECK(fake_filter_find(lan1, &multicast));
++	fake.n_log = 0;
++	CHECK_EQ(apply_run(&onu), 0);
++	CHECK_EQ(fake_log_count("filter-"), 0);
++	mib_clear(fx_mib);
++}
++
++static void t_open_by_write(void)
++{
++	apply_activity(&onu, true);
++	CHECK(onu.apply.settling);
++	fake_timer_fire(onu.apply.run);
++	CHECK(t_device_drops("gem3000"));
++	fake_timer_fire(onu.apply.cap_timer);
++	CHECK(!onu.apply.closed);
++	CHECK(!onu.apply.armed);
++}
++
++static void test_lock_onu_restart_closed(bool provisioned)
++{
++	setup();
++	sfu_fill();
++	CHECK_EQ(apply_run(&onu), 0);
++	t_lock_set(ME_CLASS_ONU_G, 0, ONU_G_ADMIN_STATE);
++	fake_timer_fire(onu.apply.run);
++	CHECK(t_device_drops("gem3000"));
++
++	t_process_restart();
++	mib_init(fx_mib);
++	onu.operational = false;
++	apply_close(&onu);
++	onu.operational = true;
++	CHECK_EQ(apply_run(&onu), 0);
++	CHECK(onu.apply.closed);
++	CHECK(t_device_drops("pon0"));
++	CHECK(t_device_drops("gem3000"));
++
++	onu.session_kept = true;
++	apply_activity(&onu, true);
++	fake_timer_fire(onu.apply.quiet_timer);
++	CHECK(onu.apply.closed);
++	CHECK(t_device_drops("gem3000"));
++
++	onu.session_kept = false;
++	if (provisioned)
++		sfu_fill();
++	t_open_by_write();
++	CHECK_EQ(t_lock_filters("pon0"), 0);
++	CHECK_EQ(t_lock_filters("gem3000"), 0);
++	mib_clear(fx_mib);
++}
++
++static struct tc_filters t_drops;
++
++static void test_restart_vlan_filter(void)
++{
++	struct oa_filter_seen foreign = { .flower = true };
++	uint8_t list[24] = { 0 };
++	struct oa_tc_observed seen;
++	const struct oa_link *link;
++	struct mib_inst *me;
++	unsigned int i, filters, rules = 0;
++
++	setup();
++	sfu_fill();
++	me = inst(ME_CLASS_VLAN_FILTER, 0x0102);
++	omci_set_u16(list, 100);
++	mib_attr_set(me, 1, list);
++	attr(me, 2, 0x10);
++	attr(me, 3, 1);
++	CHECK_EQ(apply_run(&onu), 0);
++	CHECK_EQ(oa_links_dump(&onu.rtnl, t_link_any, NULL, &t_links), 0);
++	link = rtnl_link_find(&t_links, "gem3000");
++	CHECK_EQ(oa_tc_observe(&onu.rtnl, link->ifindex, &seen), 0);
++	for (i = 0; i < seen.n_filters; i++)
++		rules += seen.filters[i].dir == OA_EGRESS &&
++			 !seen.filters[i].chain &&
++			 seen.filters[i].prio == TC_PRIO_LOCK;
++	CHECK_EQ(rules, 1);
++	tcrules_lock_compile(&t_drops);
++	foreign.dir = t_drops.f[1].dir;
++	foreign.chain = t_drops.f[1].chain;
++	foreign.prio = t_drops.f[1].prio;
++	foreign.handle = t_drops.f[1].handle;
++	CHECK_EQ(fake_filter_add(link->ifindex, &foreign), 0);
++	filters = fake_filter_count(link->ifindex);
++
++	t_process_restart();
++	mib_init(fx_mib);
++	CHECK_EQ(apply_run(&onu), 0);
++	CHECK_EQ(fake_filter_count(link->ifindex), filters);
++	for (i = 0; i < seen.n_filters; i++)
++		CHECK(fake_filter_find(link->ifindex, &seen.filters[i]));
++	CHECK(fake_filter_find(link->ifindex, &foreign));
++	mib_clear(fx_mib);
++}
++
++static void test_lock_onu_unread(void)
++{
++	setup();
++	sfu_fill();
++	CHECK_EQ(apply_run(&onu), 0);
++	t_lock_set(ME_CLASS_VEIP, 0x0201, VEIP_ADMIN_STATE);
++	fake_timer_fire(onu.apply.run);
++	CHECK(onu.apply.traffic_dropped);
++	t_lock_set(ME_CLASS_ONU_G, 0, ONU_G_ADMIN_STATE);
++	fake.fail_next[FAKE_OP_LINKS_DUMP] = -EINVAL;
++	fake_timer_fire(onu.apply.run);
++	CHECK(!t_device_drops("gem3000"));
++	CHECK(!onu.apply.traffic_dropped);
++	fake_timer_fire(onu.apply.retry);
++	CHECK(t_device_drops("gem3000"));
++	CHECK(onu.apply.traffic_dropped);
++	mib_clear(fx_mib);
++}
++
+ static void test_lock_onu_unseen(void)
+ {
+ 	setup();
+@@ -1988,6 +2171,12 @@ int main(void)
+ 	test_iphost_bridge();
+ 	test_lock_onu_devices();
+ 	test_lock_onu_after_veip();
++	test_lock_onu_restart(false);
++	test_lock_onu_restart(true);
++	test_lock_onu_restart_closed(false);
++	test_lock_onu_restart_closed(true);
++	test_restart_vlan_filter();
++	test_lock_onu_unread();
+ 	test_lock_onu_unseen();
+ 	test_lock_onu_refused();
+ 	test_lock_onu_others();
+-- 
+2.34.1
+

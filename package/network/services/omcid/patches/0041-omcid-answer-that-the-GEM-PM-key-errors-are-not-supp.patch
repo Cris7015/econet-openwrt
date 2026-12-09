@@ -1,0 +1,172 @@
+From df97419dfc21db3ded35f38ae9c9248de9bb38e2 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 15:02:11 +0100
+Subject: [PATCH] omcid: answer that the GEM PM key errors are not supported
+
+Attribute 7 of the GEM port network CTP PM (ME 341) counts the frames
+with a wrong encryption key index. The kernel has no such counter per GEM
+port, but omcid answered 0. The OLT cannot tell this from a count of 0.
+
+ITU-T G.988 clause 9.2.13 makes the attribute optional and defines it for
+G.987 systems only. Mark it as not supported in the dictionary. A Get and
+a get current data now answer result 9 and name the attribute in the
+optional-attribute mask, beside the values of the other counters.
+---
+ omcid/README.md              |  4 ++++
+ omcid/omci/me_defs.yaml      |  3 ++-
+ omcid/omci/me_tables.c       |  2 +-
+ omcid/scripts/me_review.yaml |  4 ++++
+ omcid/test/test_core.c       | 11 ++++-------
+ omcid/test/test_pm_source.c  | 18 ++++++++++++++++--
+ 6 files changed, 31 insertions(+), 11 deletions(-)
+
+diff --git a/omcid/README.md b/omcid/README.md
+index 7cc61d3..843b139 100644
+--- a/omcid/README.md
++++ b/omcid/README.md
+@@ -584,6 +584,10 @@ The same response carries the counters that the device keeps. The Airoha
+ driver keeps every counter but one: attribute 8 of class 346, the
+ Sleep_request messages, because the MAC sends none.
+ 
++Attribute 7 of class 341, the encryption key errors of a GEM port, is
++optional and is not supported in any mode: the kernel counts frames and
++bytes per GEM port only. The optional-attribute mask names it.
++
+ A kernel that does not know `tc-stats-get` keeps no counter. omcid then
+ refuses every counter of the three classes in that way, but not the two
+ OMCI message counts. If the read fails for another reason, omcid takes no
+diff --git a/omcid/omci/me_defs.yaml b/omcid/omci/me_defs.yaml
+index 66b7505..0f7878e 100644
+--- a/omcid/omci/me_defs.yaml
++++ b/omcid/omci/me_defs.yaml
+@@ -6442,7 +6442,7 @@ classes:
+     - r
+     mandatory: false
+     table: false
+-    supported: true
++    supported: false
+     avc: false
+     line: 4683
+   optional_actions:
+@@ -6453,6 +6453,7 @@ classes:
+     name: Encryption key errors
+     text: '1'
+     attr: 7
++  reviewed: 9.2.13
+ - id: 344
+   name: XG-PON TC performance monitoring history data
+   clause: 9.2.15
+diff --git a/omcid/omci/me_tables.c b/omcid/omci/me_tables.c
+index 88ad841..8b64091 100644
+--- a/omcid/omci/me_tables.c
++++ b/omcid/omci/me_tables.c
+@@ -862,7 +862,7 @@ static const struct me_attr attrs_341[] = {
+ 	{ .name = "Received GEM frames", .size = 4, .offset = 7, .n = 4, .access = ME_ACCESS_R, .flags = ME_ATTR_MANDATORY | ME_ATTR_SUPPORTED },
+ 	{ .name = "Received payload bytes", .size = 8, .offset = 11, .n = 5, .access = ME_ACCESS_R, .flags = ME_ATTR_MANDATORY | ME_ATTR_SUPPORTED },
+ 	{ .name = "Transmitted payload bytes", .size = 8, .offset = 19, .n = 6, .access = ME_ACCESS_R, .flags = ME_ATTR_MANDATORY | ME_ATTR_SUPPORTED },
+-	{ .name = "Encryption key errors", .size = 4, .offset = 27, .n = 7, .access = ME_ACCESS_R, .flags = ME_ATTR_SUPPORTED },
++	{ .name = "Encryption key errors", .size = 4, .offset = 27, .n = 7, .access = ME_ACCESS_R, .flags = 0 },
+ };
+ 
+ static const struct me_tca tcas_341[] = {
+diff --git a/omcid/scripts/me_review.yaml b/omcid/scripts/me_review.yaml
+index afe5022..89a181b 100644
+--- a/omcid/scripts/me_review.yaml
++++ b/omcid/scripts/me_review.yaml
+@@ -131,6 +131,10 @@ classes:
+     clause: 9.1.14
+     attrs:
+       11: {name: EPON setup extension}
++  341:
++    clause: 9.2.13
++    attrs:
++      7: {supported: false}
+   344:
+     clause: 9.2.15
+     created_by: olt
+diff --git a/omcid/test/test_core.c b/omcid/test/test_core.c
+index e9d9616..a423cc6 100644
+--- a/omcid/test/test_core.c
++++ b/omcid/test/test_core.c
+@@ -1821,7 +1821,7 @@ static void absent_check(const uint8_t *contents, uint32_t tx_frames,
+  *
+  * The absent counters are reported in the attribute masks of Get and get
+  * current data, in both formats. Once the source reads them they count
+- * from 0.
++ * from 0. Attribute 7 of ME 341 stays refused, because it is not supported.
+  */
+ static void test_pm_absent(void)
+ {
+@@ -1888,12 +1888,10 @@ static void test_pm_absent(void)
+ 	CHECK_EQ(request(0xb7, OMCI_MT_GET_CURRENT_DATA, 341, 3, was_absent, 2,
+ 			 true), 1);
+ 	contents = reply_contents();
+-	CHECK_EQ(contents[0], OMCI_RESULT_OK);
+-	CHECK_EQ(omci_get_u16(contents + 1),
+-		 GEM_PM_ABSENT_MANDATORY | GEM_PM_ABSENT_OPTIONAL);
++	CHECK_EQ(contents[0], OMCI_RESULT_ATTRIBUTES_FAILED);
++	CHECK_EQ(omci_get_u16(contents + 1), GEM_PM_ABSENT_MANDATORY);
+ 	CHECK_EQ(omci_get_u32(contents + 3), 0);
+-	CHECK_EQ(omci_get_u32(contents + 7), 0);
+-	CHECK_EQ(omci_get_u16(contents + GET_OPT_MASK), 0);
++	CHECK_EQ(omci_get_u16(contents + GET_OPT_MASK), GEM_PM_ABSENT_OPTIONAL);
+ 	CHECK_EQ(omci_get_u16(contents + GET_EXEC_MASK), 0);
+ 	CHECK(!omci_alarm_get(mib_inst_find(&omci.mib, 341, 3), 1));
+ 	mock.gem_counters[4] = 2005;
+@@ -1902,7 +1900,6 @@ static void test_pm_absent(void)
+ 			 true), 1);
+ 	contents = reply_contents();
+ 	CHECK_EQ(omci_get_u32(contents + 3), 5);
+-	CHECK_EQ(omci_get_u32(contents + 7), 3);
+ 	CHECK_EQ(request(0xb8, OMCI_MT_GET, 341, 3, counters, 2, true), 1);
+ 	absent_check(reply_contents(), 10, 30, 40);
+ 
+diff --git a/omcid/test/test_pm_source.c b/omcid/test/test_pm_source.c
+index 8f27bba..4891388 100644
+--- a/omcid/test/test_pm_source.c
++++ b/omcid/test/test_pm_source.c
+@@ -1088,18 +1088,25 @@ static void test_eth_ani(void)
+ 
+ /**
+  * test_gem - the counters of a GEM port network CTP PM from the pon family
++ *
++ * The encryption key errors are not supported, whether the port has counters
++ * or not: a Get and a get current data say so beside the other counters.
+  */
+ static void test_gem(void)
+ {
++	uint16_t key_errors = ME_ATTR_MASK(7), frames = ME_ATTR_MASK(4);
+ 	uint64_t counters[ME_ATTR_MAX + 1] = { 0 };
++	uint64_t want[ME_ATTR_MAX + 1] = { 0 };
+ 	struct mib_inst *ctp, *pm;
+ 
+ 	bare_setup();
+-	ctp = inst_create(ME_CLASS_GEM_CTP, 0x0801);
+-	pm = inst_create(ME_CLASS_GEM_CTP_PM, 0x0801);
++	ctp = inst_create(ME_CLASS_GEM_CTP, SEED_ANI_G);
++	pm = inst_create(ME_CLASS_GEM_CTP_PM, SEED_ANI_G);
+ 	if (!ctp || !pm)
+ 		return;
+ 	CHECK_EQ(omcid_pm_read(&onu.omci, pm, counters), -1);
++	answer_check(history_get(ME_CLASS_GEM_CTP_PM, frames | key_errors),
++		     ME_CLASS_GEM_CTP_PM, frames, key_errors, 0, want);
+ 
+ 	mib_attr_uint_set(ctp, 1, 1025);
+ 	fake.gem_stats_set = true;
+@@ -1113,6 +1120,13 @@ static void test_gem(void)
+ 	CHECK_EQ(counters[4], 22);
+ 	CHECK_EQ(counters[5], 3333);
+ 	CHECK_EQ(counters[6], 4444);
++
++	answer_check(history_get(ME_CLASS_GEM_CTP_PM, frames | key_errors),
++		     ME_CLASS_GEM_CTP_PM, frames, key_errors, 0, want);
++	fake.gem_stats.rx_frames += 5;
++	want[4] = 5;
++	answer_check(current_get(ME_CLASS_GEM_CTP_PM, frames | key_errors),
++		     ME_CLASS_GEM_CTP_PM, frames, key_errors, 0, want);
+ }
+ 
+ /**
+-- 
+2.34.1
+

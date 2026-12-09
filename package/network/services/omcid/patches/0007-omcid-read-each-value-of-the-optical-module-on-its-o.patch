@@ -1,0 +1,508 @@
+From d6ae3e579089e9366ad8c3ffc5d790a1e806cb93 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 13:38:01 +0100
+Subject: [PATCH] omcid: read each value of the optical module on its own
+
+optics_hwmon_read() failed as a whole when one hwmon attribute could not be
+read. The en7571 driver answers ENODATA for the transmit or the received
+power of a module without that calibration. The self test of the ANI-G then
+reported no value at all, both optical levels failed, and no optical alarm
+was compared, although the driver had the other values.
+
+Record for each value whether it was read. An unread value reports as an
+unsupported test (ITU-T G.988 clause A.3.39.5), fails its own optical level
+attribute and changes no alarm. The read fails only without the hwmon.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/README.md                     | 15 ++++++---
+ omcid/me/hooks.c                    | 29 +++++++++++------
+ omcid/optics.c                      | 31 +++++++++---------
+ omcid/optics.h                      | 16 ++++++++--
+ omcid/optics_alarm.c                |  9 +++---
+ omcid/test/olt_sim.c                | 31 +++++++++++++++---
+ omcid/test/scripts/ani-g-levels.olt |  6 ++++
+ omcid/test/scripts/ani-g-test.olt   | 12 +++++++
+ omcid/test/test_hwmon.c             | 49 ++++++++++++++++++++++++++---
+ omcid/test/test_optics.c            | 24 ++++++++++++--
+ 10 files changed, 175 insertions(+), 47 deletions(-)
+
+diff --git a/omcid/README.md b/omcid/README.md
+index c77918c..4461ecc 100644
+--- a/omcid/README.md
++++ b/omcid/README.md
+@@ -257,6 +257,10 @@ registered rather than by a fixed index, since hwmon numbering follows the
+ probe order of every driver in the system. The name is the `optics_hwmon`
+ option of the `onu` section and defaults to `an8901`.
+ 
++omcid reads each value on its own. The driver of a module can lack a value, or
++refuse it because the module has no calibration for it. The other values still
++report.
++
+ A value that cannot be read reports as test type 0 with two zero bytes, which
+ is how the Recommendation marks an unsupported test. Zero received power does
+ the same rather than reporting 0 dBuW, which would be one microwatt of light.
+@@ -372,9 +376,9 @@ module. The threshold behind the flag is the module's.
+ 
+ A sample changes no alarm in these cases:
+ 
+-- omcid cannot read the hwmon, or one of its values. A module without
+-  `curr1_crit_alarm` still reads; only the alarm 6 then keeps its
+-  level.
++- omcid cannot read the hwmon.
++- omcid cannot read the value of the alarm. The other alarms are still
++  compared. A module without `curr1_crit_alarm` never raises the alarm 6.
+ - The power reads 0. hwmon rounds to 1 uW, so 0 is no light, or a level
+   below -33 dBm. The self test of the ANI-G takes a power of 0 as no
+   measurement in the same way. A transmitter that is off reads 0, so
+@@ -990,8 +994,9 @@ hooks. A script has these lines:
+ - `session` ends the OMCC session and starts the next one.
+ - `optics MC MV MA TX_UW RX_UW` sets what the optical module reads:
+   thousandths of a degree Celsius, millivolts, the bias in milliamperes,
+-  the transmit and the received power in microwatts. `optics off` makes
+-  the read fail, which is also the state at the start.
++  the transmit and the received power in microwatts. A `-` is a value
++  that the module cannot read. `optics off` makes the read fail, which is
++  also the state at the start.
+ - `link PORT up [IND]` and `link PORT down` report the carrier of a
+   subscriber port, from 1, with the configuration indication of PPTP
+   Ethernet UNI attribute 7.
+diff --git a/omcid/me/hooks.c b/omcid/me/hooks.c
+index 205b978..2d76679 100644
+--- a/omcid/me/hooks.c
++++ b/omcid/me/hooks.c
+@@ -720,22 +720,33 @@ static int ani_g_test(struct omci *omci, struct mib_inst *inst,
+ 					 sizeof(result));
+ 	}
+ 
+-	pos = test_put(pos, ANI_TEST_VOLTAGE,
+-		       clamp16(optics.voltage_mv / 20.0));
++	if (optics.voltage_known)
++		pos = test_put(pos, ANI_TEST_VOLTAGE,
++			       clamp16(optics.voltage_mv / 20.0));
++	else
++		pos = test_put_unsupported(pos);
+ 
+-	if (power_dbuw(optics.rx_uw, &power))
++	if (optics.rx_known && power_dbuw(optics.rx_uw, &power))
+ 		pos = test_put(pos, ANI_TEST_RX_POWER, power);
+ 	else
+ 		pos = test_put_unsupported(pos);
+ 
+-	if (power_dbuw(optics.tx_uw, &power))
++	if (optics.tx_known && power_dbuw(optics.tx_uw, &power))
+ 		pos = test_put(pos, ANI_TEST_TX_POWER, power);
+ 	else
+ 		pos = test_put_unsupported(pos);
+ 
+-	pos = test_put(pos, ANI_TEST_BIAS, clamp_u16(optics.bias_ma * 500.0));
+-	pos = test_put(pos, ANI_TEST_TEMPERATURE,
+-		       clamp16(optics.temperature_mc * 256.0 / 1000.0));
++	if (optics.bias_known)
++		pos = test_put(pos, ANI_TEST_BIAS,
++			       clamp_u16(optics.bias_ma * 500.0));
++	else
++		pos = test_put_unsupported(pos);
++
++	if (optics.temperature_known)
++		pos = test_put(pos, ANI_TEST_TEMPERATURE,
++			       clamp16(optics.temperature_mc * 256.0 / 1000.0));
++	else
++		pos = test_put_unsupported(pos);
+ 
+ 	return test_result_queue(omci, inst, req, result, sizeof(result));
+ }
+@@ -761,12 +772,12 @@ static uint16_t ani_g_levels_fill(struct omcid *onu, struct mib_inst *inst,
+ 
+ 	if (optics_read(onu->cfg.optics_hwmon, &optics))
+ 		return mask;
+-	if (power_dbuw(optics.rx_uw, &level))
++	if (optics.rx_known && power_dbuw(optics.rx_uw, &level))
+ 		mib_attr_uint_set(inst, ANI_G_OPTICAL_LEVEL,
+ 				  (uint16_t)(level - DBUW_STEPS_AT_0_DBM));
+ 	else
+ 		failed |= ME_ATTR_MASK(ANI_G_OPTICAL_LEVEL);
+-	if (power_dbuw(optics.tx_uw, &level))
++	if (optics.tx_known && power_dbuw(optics.tx_uw, &level))
+ 		mib_attr_uint_set(inst, ANI_G_TRANSMIT_LEVEL,
+ 				  (uint16_t)(level - DBUW_STEPS_AT_0_DBM));
+ 	else
+diff --git a/omcid/optics.c b/omcid/optics.c
+index 39e3fe8..7a6622a 100644
+--- a/omcid/optics.c
++++ b/omcid/optics.c
+@@ -112,16 +112,15 @@ static int hwmon_find(const char *root, const char *name, char *dir, size_t len)
+  * @name: the hwmon name the optics driver registered
+  * @out: filled on success, with @out->valid true
+  *
+- * The high alarm flag of the laser bias is not part of a test result, so a
+- * module without it reads, with @out->bias_high_alarm_known false.
++ * Each value is read on its own. The driver of a module can lack a value or
++ * refuse to read it, for example without the calibration it needs; the flag of
++ * that value is then false and the others stay.
+  *
+- * Return: 0 when every value was read, -1 otherwise. A partial read is a
+- * failure: a test result carrying some live values and some zeros would be
+- * read as measurements.
++ * Return: 0 when the hwmon was found, -1 otherwise.
+  */
+ int optics_hwmon_read(const char *root, const char *name, struct optics *out)
+ {
+-	long long temp, volt, bias, tx, rx, bias_high_alarm;
++	long long temp = 0, volt = 0, bias = 0, tx = 0, rx = 0, high_alarm = 0;
+ 	char dir[PATH_MAX];
+ 
+ 	memset(out, 0, sizeof(*out));
+@@ -129,21 +128,19 @@ int optics_hwmon_read(const char *root, const char *name, struct optics *out)
+ 	if (hwmon_find(root, name, dir, sizeof(dir)))
+ 		return -1;
+ 
+-	if (value_read(dir, "temp1_input", &temp) ||
+-	    value_read(dir, "in0_input", &volt) ||
+-	    value_read(dir, "curr1_input", &bias) ||
+-	    value_read(dir, "power1_input", &tx) ||
+-	    value_read(dir, "power2_input", &rx))
+-		return -1;
+-
++	out->temperature_known = !value_read(dir, "temp1_input", &temp);
++	out->voltage_known = !value_read(dir, "in0_input", &volt);
++	out->bias_known = !value_read(dir, "curr1_input", &bias);
++	out->tx_known = !value_read(dir, "power1_input", &tx);
++	out->rx_known = !value_read(dir, "power2_input", &rx);
++	out->bias_high_alarm_known = !value_read(dir, "curr1_crit_alarm",
++						 &high_alarm);
+ 	out->temperature_mc = (int32_t)temp;
+ 	out->voltage_mv = (uint32_t)volt;
+ 	out->bias_ma = (uint32_t)bias;
+ 	out->tx_uw = (uint32_t)tx;
+ 	out->rx_uw = (uint32_t)rx;
+-	out->bias_high_alarm_known = !value_read(dir, "curr1_crit_alarm",
+-						 &bias_high_alarm);
+-	out->bias_high_alarm = out->bias_high_alarm_known && bias_high_alarm;
++	out->bias_high_alarm = high_alarm;
+ 	out->valid = true;
+ 
+ 	return 0;
+@@ -154,7 +151,7 @@ int optics_hwmon_read(const char *root, const char *name, struct optics *out)
+  * @name: the hwmon name the optics driver registered
+  * @out: filled on success, with @out->valid true
+  *
+- * Return: 0 when every value was read, -1 otherwise, as optics_hwmon_read()
++ * Return: 0 when the hwmon was found, -1 otherwise, as optics_hwmon_read()
+  * below /sys/class/hwmon.
+  */
+ int optics_read(const char *name, struct optics *out)
+diff --git a/omcid/optics.h b/omcid/optics.h
+index 67a7888..72e2c19 100644
+--- a/omcid/optics.h
++++ b/omcid/optics.h
+@@ -15,8 +15,15 @@
+  * @tx_uw: microwatts, as hwmon reports power1_input
+  * @rx_uw: microwatts, as hwmon reports power2_input
+  * @bias_high_alarm: the high alarm flag of the laser bias, curr1_crit_alarm
+- * @bias_high_alarm_known: whether the module has @bias_high_alarm
+- * @valid: whether every other value was read
++ * @temperature_known: @temperature_mc was read
++ * @voltage_known: @voltage_mv was read
++ * @bias_known: @bias_ma was read
++ * @tx_known: @tx_uw was read
++ * @rx_known: @rx_uw was read
++ * @bias_high_alarm_known: @bias_high_alarm was read
++ * @valid: the hwmon of the module was found
++ *
++ * A value that was not read is 0.
+  *
+  * The module on this board is soldered and its A0h page is not an SFF-8472
+  * identifier. ethtool reports no module diagnostics for it; hwmon is what
+@@ -29,6 +36,11 @@ struct optics {
+ 	uint32_t tx_uw;
+ 	uint32_t rx_uw;
+ 	bool bias_high_alarm;
++	bool temperature_known;
++	bool voltage_known;
++	bool bias_known;
++	bool tx_known;
++	bool rx_known;
+ 	bool bias_high_alarm_known;
+ 	bool valid;
+ };
+diff --git a/omcid/optics_alarm.c b/omcid/optics_alarm.c
+index 944e7b0..e6bb57d 100644
+--- a/omcid/optics_alarm.c
++++ b/omcid/optics_alarm.c
+@@ -131,6 +131,7 @@ static void power_alarm_update(struct omcid *onu, struct mib_inst *ani,
+ 			       const struct optics *optics)
+ {
+ 	uint32_t uw = desc->transmit ? optics->tx_uw : optics->rx_uw;
++	bool known = desc->transmit ? optics->tx_known : optics->rx_known;
+ 	uint64_t pw = uw * PW_PER_UW;
+ 	uint64_t limit;
+ 	int half_db;
+@@ -141,7 +142,7 @@ static void power_alarm_update(struct omcid *onu, struct mib_inst *ani,
+ 			  "uW");
+ 		return;
+ 	}
+-	if (!uw)
++	if (!known || !uw)
+ 		return;
+ 	limit = half_db_to_pw(half_db);
+ 	alarm_set(onu, ani, desc->alarm, desc->name,
+@@ -158,9 +159,9 @@ static void power_alarm_update(struct omcid *onu, struct mib_inst *ani,
+  * referred to 0 dBm. The alarm of the lower threshold is raised while the
+  * power is below it, the alarm of the upper threshold while the power is
+  * above it. A threshold that selects the internal policy of the ONU clears
+- * its alarm; a power of zero changes no alarm. The laser bias current
+- * alarm is the high alarm flag of the module; a module without the flag
+- * changes no laser bias current alarm.
++ * its alarm; a power of zero or one that was not read changes no alarm. The
++ * laser bias current alarm is the high alarm flag of the module; a module
++ * without the flag changes no laser bias current alarm.
+  */
+ void omcid_optics_alarms_update(struct omcid *onu,
+ 				const struct optics *optics)
+diff --git a/omcid/test/olt_sim.c b/omcid/test/olt_sim.c
+index af80b79..0f3e292 100644
+--- a/omcid/test/olt_sim.c
++++ b/omcid/test/olt_sim.c
+@@ -1014,16 +1014,32 @@ static void cmd_quirk(const char *arg)
+ 		mismatch("expected: quirk NAME on|off|default");
+ }
+ 
++static bool optics_value(const char **pos, bool *known, long *out)
++{
++	const char *text = *pos + strspn(*pos, " ");
++	char *end;
++
++	*known = strncmp(text, "- ", 2) && strcmp(text, "-");
++	*out = 0;
++	if (!*known) {
++		*pos = text + 1;
++		return true;
++	}
++	*out = strtol(text, &end, 10);
++	*pos = end;
++	return end != text;
++}
++
+ /**
+  * cmd_optics - set what the optical module reads
+  * @arg: "off", or the temperature in thousandths of a degree Celsius, the
+  *	 voltage in mV, the bias in mA, the transmit and the received power
+- *	 in uW
++ *	 in uW, each of them "-" when the module cannot read it
+  */
+ static void cmd_optics(const char *arg)
+ {
+ 	struct optics *optics = &sim.optics;
+-	int temperature;
++	long temperature, voltage, bias, tx, rx;
+ 
+ 	if (wire_mode()) {
+ 		mismatch("optics is not a wire mode command");
+@@ -1032,12 +1048,19 @@ static void cmd_optics(const char *arg)
+ 	memset(optics, 0, sizeof(*optics));
+ 	if (!strcmp(arg, "off"))
+ 		return;
+-	if (sscanf(arg, "%d %u %u %u %u", &temperature, &optics->voltage_mv,
+-		   &optics->bias_ma, &optics->tx_uw, &optics->rx_uw) != 5) {
++	if (!optics_value(&arg, &optics->temperature_known, &temperature) ||
++	    !optics_value(&arg, &optics->voltage_known, &voltage) ||
++	    !optics_value(&arg, &optics->bias_known, &bias) ||
++	    !optics_value(&arg, &optics->tx_known, &tx) ||
++	    !optics_value(&arg, &optics->rx_known, &rx)) {
+ 		mismatch("expected: optics off or optics MC MV MA TX_UW RX_UW");
+ 		return;
+ 	}
+ 	optics->temperature_mc = temperature;
++	optics->voltage_mv = voltage;
++	optics->bias_ma = bias;
++	optics->tx_uw = tx;
++	optics->rx_uw = rx;
+ 	optics->valid = true;
+ }
+ 
+diff --git a/omcid/test/scripts/ani-g-levels.olt b/omcid/test/scripts/ani-g-levels.olt
+index 42ac79b..d7ebecb 100644
+--- a/omcid/test/scripts/ani-g-levels.olt
++++ b/omcid/test/scripts/ani-g-levels.olt
+@@ -20,6 +20,12 @@ optics 63727 3360 16 4393 0
+ rx 0300490a01078001 0044000000000000000000000000000000000000000000000000000000000000 00000028
+ tx 0300290a01078001 0900040c8e000000000000000000000000000000000000000000000000000040 00000028
+ 
++# A module that cannot read the transmit power still answers the received
++# power.
++optics 63727 3360 16 - 1000
++rx 0302490a01078001 0044000000000000000000000000000000000000000000000000000000000000 00000028
++tx 0302290a01078001 0900400000000000000000000000000000000000000000000000000000000004 00000028
++
+ # A module that cannot be read answers neither level.
+ optics off
+ rx 0301490a01078001 0044000000000000000000000000000000000000000000000000000000000000 00000028
+diff --git a/omcid/test/scripts/ani-g-test.olt b/omcid/test/scripts/ani-g-test.olt
+index 2930f74..6129a75 100644
+--- a/omcid/test/scripts/ani-g-test.olt
++++ b/omcid/test/scripts/ani-g-test.olt
+@@ -37,6 +37,18 @@ tx 0201320a01078001 000000000000000000000000000000000000000000000000000000000000
+ wait 1
+ tx 02011b0a01078001 0000000000000000000000000000000000000000000000000000000000000000 00000028
+ 
++# A value that the module cannot read is type 0; the others stay.
++optics 63727 3360 16 - -
++rx 0203520a01078001 0700000000000000000000000000000000000000000000000000000000000000 00000028
++tx 0203320a01078001 0000000000000000000000000000000000000000000000000000000000000000 00000028
++wait 1
++tx 02031b0a01078001 0100a8000000000000091f400c3fba0000000000000000000000000000000000 00000028
++optics - - - 4393 19
++rx 0204520a01078001 0700000000000000000000000000000000000000000000000000000000000000 00000028
++tx 0204320a01078001 0000000000000000000000000000000000000000000000000000000000000000 00000028
++wait 1
++tx 02041b0a01078001 0000000318fa0547260000000000000000000000000000000000000000000000 00000028
++
+ # No light is no measurement, not 0 dBuW.
+ optics 63727 3360 16 4393 0
+ rx 0202520a01078001 0700000000000000000000000000000000000000000000000000000000000000 00000028
+diff --git a/omcid/test/test_hwmon.c b/omcid/test/test_hwmon.c
+index b9e2423..2a62873 100644
+--- a/omcid/test/test_hwmon.c
++++ b/omcid/test/test_hwmon.c
+@@ -118,6 +118,11 @@ static void test_read(void)
+ 	CHECK_EQ(optics.tx_uw, 4393);
+ 	CHECK_EQ(optics.rx_uw, 19);
+ 	CHECK(optics.bias_high_alarm);
++	CHECK(optics.temperature_known);
++	CHECK(optics.voltage_known);
++	CHECK(optics.bias_known);
++	CHECK(optics.tx_known);
++	CHECK(optics.rx_known);
+ 	CHECK(optics.bias_high_alarm_known);
+ 	t_hwmon_remove("hwmon0");
+ 	t_hwmon_remove("hwmon1");
+@@ -142,15 +147,50 @@ static void test_no_bias_alarm(void)
+ }
+ 
+ /**
+- * test_value_missing - a missing receive power file makes the read fail
++ * test_value_missing - a missing file loses its own value and no other
+  */
+ static void test_value_missing(void)
+ {
+ 	struct optics optics;
++	unsigned int i;
+ 
+-	t_hwmon_add("hwmon3", T_NAME "\n", "power2_input");
+-	CHECK_EQ(optics_hwmon_read(t_root, T_NAME, &optics), -1);
+-	CHECK(!optics.valid);
++	for (i = 1; i < ARRAY_SIZE(t_leaves); i++) {
++		const char *skip = t_leaves[i].name;
++
++		t_hwmon_add("hwmon3", T_NAME "\n", skip);
++		CHECK_EQ(optics_hwmon_read(t_root, T_NAME, &optics), 0);
++		CHECK(optics.valid);
++		CHECK_EQ(optics.temperature_known,
++			 !!strcmp(skip, "temp1_input"));
++		CHECK_EQ(optics.temperature_mc,
++			 optics.temperature_known ? 63727 : 0);
++		CHECK_EQ(optics.voltage_known, !!strcmp(skip, "in0_input"));
++		CHECK_EQ(optics.voltage_mv, optics.voltage_known ? 3360 : 0);
++		CHECK_EQ(optics.bias_known, !!strcmp(skip, "curr1_input"));
++		CHECK_EQ(optics.bias_ma, optics.bias_known ? 16 : 0);
++		CHECK_EQ(optics.tx_known, !!strcmp(skip, "power1_input"));
++		CHECK_EQ(optics.tx_uw, optics.tx_known ? 4393 : 0);
++		CHECK_EQ(optics.rx_known, !!strcmp(skip, "power2_input"));
++		CHECK_EQ(optics.rx_uw, optics.rx_known ? 19 : 0);
++		CHECK_EQ(optics.bias_high_alarm_known,
++			 !!strcmp(skip, "curr1_crit_alarm"));
++		t_hwmon_remove("hwmon3");
++	}
++}
++
++static void test_value_refused(void)
++{
++	struct optics optics;
++	char path[T_PATH_MAX];
++
++	t_hwmon_add("hwmon3", T_NAME "\n", "power1_input");
++	t_path(path, "hwmon3", "power1_input");
++	mkdir(path, 0755);
++	CHECK_EQ(optics_hwmon_read(t_root, T_NAME, &optics), 0);
++	CHECK(!optics.tx_known);
++	CHECK(optics.rx_known);
++	CHECK_EQ(optics.rx_uw, 19);
++	rmdir(path);
+ 	t_hwmon_remove("hwmon3");
+ }
+ 
+@@ -182,6 +222,7 @@ int main(void)
+ 	test_read();
+ 	test_no_bias_alarm();
+ 	test_value_missing();
++	test_value_refused();
+ 	test_name_missing();
+ 	rmdir(t_root);
+ 	return test_report("test-hwmon");
+diff --git a/omcid/test/test_optics.c b/omcid/test/test_optics.c
+index aa43e4d..73f5148 100644
+--- a/omcid/test/test_optics.c
++++ b/omcid/test/test_optics.c
+@@ -129,7 +129,7 @@ static void setup(void)
+  */
+ static void received(uint32_t uw)
+ {
+-	struct optics optics = { .rx_uw = uw, .valid = true };
++	struct optics optics = { .rx_uw = uw, .rx_known = true, .valid = true };
+ 
+ 	omcid_optics_alarms_update(&onu, &optics);
+ }
+@@ -140,7 +140,7 @@ static void received(uint32_t uw)
+  */
+ static void transmitted(uint32_t uw)
+ {
+-	struct optics optics = { .tx_uw = uw, .valid = true };
++	struct optics optics = { .tx_uw = uw, .tx_known = true, .valid = true };
+ 
+ 	omcid_optics_alarms_update(&onu, &optics);
+ }
+@@ -329,6 +329,24 @@ static void test_no_light(void)
+ 	CHECK(rx_high());
+ }
+ 
++static void test_power_unknown(void)
++{
++	struct optics optics = { .rx_uw = UW_AT_MINUS_20_DBM - 1,
++				 .tx_uw = 1, .valid = true };
++
++	setup();
++	mib_attr_uint_set(ani, ANI_G_RX_THRESHOLD_LOW, CODE_MINUS_20_DBM);
++	mib_attr_uint_set(ani, ANI_G_TX_THRESHOLD_LOW, CODE_PLUS_2_DBM);
++	omcid_optics_alarms_update(&onu, &optics);
++	CHECK(!rx_low());
++	CHECK(!tx_low());
++
++	optics.rx_known = true;
++	omcid_optics_alarms_update(&onu, &optics);
++	CHECK(rx_low());
++	CHECK(!tx_low());
++}
++
+ /**
+  * test_policy_clears - a threshold set back to the policy of the ONU clears its
+  * alarm
+@@ -590,6 +608,7 @@ static void test_sample(void)
+ 	setup();
+ 	mib_attr_uint_set(ani, ANI_G_RX_THRESHOLD_LOW, CODE_MINUS_20_DBM);
+ 	fake.optics.rx_uw = UW_AT_MINUS_20_DBM;
++	fake.optics.rx_known = true;
+ 	sample_run();
+ 	CHECK_EQ(fake.n_optics_read, 1);
+ 	CHECK(!rx_low());
+@@ -638,6 +657,7 @@ int main(void)
+ 	test_threshold_itself();
+ 	test_range();
+ 	test_no_light();
++	test_power_unknown();
+ 	test_policy_clears();
+ 	test_transmit_defaults();
+ 	test_transmit_low();
+-- 
+2.34.1
+

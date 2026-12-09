@@ -1,0 +1,909 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 06:56:02 +0100
+Subject: [PATCH] omcid: end a settle only with a complete service path
+
+After a MIB reset omcid kept the objects of the earlier session until the
+OLT was quiet for 1 s after a write, or for 30 s after the reset. The lab
+OLT does not always keep to these times. In one activation it paused 4 to
+6 s after its third write, the unlock of the ONU-G. omcid took the pause for
+the end, deleted the T-CONT, the GEM port and the 8 mapper rules, and pon0
+lost its carrier for 6 s. In another the first write came 49 s after the
+reset, so the limit of 30 s ended the settle first.
+
+A longer quiet time only moves the number, so ask the MIB instead:
+
+- Quiet time ends a settle only when the model holds a live upstream GEM port
+  with a steering rule or a network device of its own. A device of its own
+  counts because an IP host on its own GEM port has no steering rule, and its
+  interface waits for the end of the settle too.
+- The limit of 30 s starts with the first write. It also starts when the link
+  comes back and the MIB data sync is not 0: an OLT that finds its MIB in
+  place writes nothing, and a closed subscriber side would never open.
+- The limit does not end a settle outside O5, on an open subscriber side
+  either. The run after the return of the link would delete against the part
+  of the MIB that the OLT wrote before the loss.
+
+A settle can now last up to the limit, so a lock no longer waits for its end.
+When the MIB locks the ONU-G or the VEIP, a run in a settle installs the drop
+filters and the offload block first, as it does on a closed subscriber side.
+A lock says nothing about the end of the provisioning: the OLT can send it
+early and pause, so the deletes still wait.
+
+An OLT that resets the MIB and then writes nothing keeps the earlier T-CONT
+and GEM port in the kernel until its next write.
+
+Tests that fired the limit without a write now write first.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/README.md           |  26 +++-
+ omcid/apply/apply.c       |  64 +++++---
+ omcid/model/model.c       |  21 +++
+ omcid/model/model.h       |   1 +
+ omcid/test/test_apply.c   |  62 ++++++--
+ omcid/test/test_model.c   |  31 ++++
+ omcid/test/test_runtime.c | 318 ++++++++++++++++++++++++++++++++------
+ 7 files changed, 441 insertions(+), 82 deletions(-)
+
+diff --git a/omcid/README.md b/omcid/README.md
+index 4bb0d3c..85b2c1a 100644
+--- a/omcid/README.md
++++ b/omcid/README.md
+@@ -985,10 +985,22 @@ reconciler settles:
+   the MIB is incomplete until the OLT is done.
+ 
+ The settle ends 1 s (`APPLY_SETTLE_QUIET_MS`) after the last PDU of the
+-OLT, counted from the first create or set after the reset, and at the
+-latest 30 s (`APPLY_SETTLE_MAX_MS`) after the reset. The run at the end
+-deletes what the OLT did not provision again and commits the rest once.
+-An object the OLT sends again unchanged is never taken down.
++OLT, once the MIB names a complete service path: a GEM port on a T-CONT with
++an alloc-id that a steering rule or a bridge port reaches. Without such a
++path the settle ends 30 s (`APPLY_SETTLE_MAX_MS`) after the first write that
++follows the reset. Before that write nothing ends it: an OLT that resets the
++MIB and writes nothing keeps the earlier T-CONTs and GEM ports in the kernel
++until its next write.
++
++A settle does not end outside O5. The return of the link starts the 30 s
++again when the MIB data sync is not 0.
++
++A lock does not wait for the end. When the OLT locks the ONU-G or the VEIP
++in a settle, the drop filters of `pon0` and the offload block come at once. A
++later unlock takes effect at the end of the settle.
++
++The run at the end deletes what the OLT did not provision again and commits
++the rest once. An object the OLT sends again unchanged is never taken down.
+ 
+ An OLT also changes services without a MIB reset. The managed entities of
+ one change arrive as many requests, and an OLT can delete a managed entity
+@@ -1064,9 +1076,9 @@ run asks again. The kernel ends the block when omcid stops.
+ omcid keeps no MIB over a restart, so at its start it does not know whether the
+ OLT locks the service. It closes the subscriber side: `pon0` drops all frames in
+ both directions, and the offload block is set. The first write of the OLT, a MIB
+-reset, Create, Set or Delete, starts a settle. The end of that settle in O5 opens
+-the subscriber side, unless the MIB holds a lock then. `closed` in the `apply`
+-table of `status` tells, and `closed_reason` says what omcid waits for:
++reset, Create, Set or Delete, starts a settle. The end of that settle in O5
++(section "After a MIB reset") opens the subscriber side, unless the MIB holds a
++lock then. `closed` in the `apply` table of `status` tells, and `closed_reason` says what omcid waits for:
+ `provisioning`, or `session-retry` while a kept session has its hour (section "A
+ start in an OLT session"). `close_failed` is true as long as the drop filters are not
+ in place. omcid then tries again and applies nothing else, and the subscriber side
+diff --git a/omcid/apply/apply.c b/omcid/apply/apply.c
+index 91462f9..8a7fc79 100644
+--- a/omcid/apply/apply.c
++++ b/omcid/apply/apply.c
+@@ -2190,11 +2190,16 @@ static void audit_cb(void *priv)
+ 	ob_timer_set(onu->apply.audit, APPLY_AUDIT_MS);
+ }
+ 
+-static void settle_restart(struct apply *apply)
++static void settle_restart(struct omcid *onu)
+ {
++	struct apply *apply = &onu->apply;
++
+ 	apply->provisioning = false;
+ 	ob_timer_cancel(apply->quiet_timer);
+-	ob_timer_set(apply->cap_timer, APPLY_SETTLE_MAX_MS);
++	if (mib_mds_get(&onu->omci.mib))
++		ob_timer_set(apply->cap_timer, APPLY_SETTLE_MAX_MS);
++	else
++		ob_timer_cancel(apply->cap_timer);
+ }
+ 
+ static void offload_block_commit(struct omcid *onu)
+@@ -2233,12 +2238,19 @@ void apply_desired_build(struct omcid *onu)
+ 		apply->desired.veip_locked = true;
+ }
+ 
+-static int close_commit(struct omcid *onu)
++static int lock_commit(struct omcid *onu)
+ {
+-	struct apply *apply = &onu->apply;
+ 	int errors = pon_filters_commit(onu);
+ 
+ 	offload_block_commit(onu);
++	return errors;
++}
++
++static int close_commit(struct omcid *onu)
++{
++	struct apply *apply = &onu->apply;
++	int errors = lock_commit(onu);
++
+ 	if (errors) {
+ 		apply->close_failed = true;
+ 		return errors;
+@@ -2248,7 +2260,7 @@ static int close_commit(struct omcid *onu)
+ 	apply->close_failed = false;
+ 	LOG_N("apply: the subscriber side is closed until the OLT provisioned the ONU");
+ 	if (apply->settling)
+-		settle_restart(apply);
++		settle_restart(onu);
+ 	return 0;
+ }
+ 
+@@ -2274,9 +2286,10 @@ void apply_close(struct omcid *onu)
+  * T-CONTs, the GEM ports, the GEM and gem-mapper network devices and the
+  * mapper rules that are missing are created; the deletes, the traffic
+  * control, the port settings, the network set and the report of what is left
+- * out wait for the end of the settle. A failed
+- * operation arms a retry with growing backoff. Failures that repeat
+- * APPLY_RETRY_LOUD times at the longest delay go on at debug level.
++ * out wait for the end of the settle. The drop filters and the offload block
++ * of a lock do not wait for it. A failed operation arms a retry with growing
++ * backoff. Failures that repeat APPLY_RETRY_LOUD times at the longest delay
++ * go on at debug level.
+  *
+  * Return: the number of failed operations, or -1 when the kernel could
+  * not be read.
+@@ -2306,7 +2319,11 @@ int apply_run(struct omcid *onu)
+ 		goto retry;
+ 	}
+ 
+-	errors = apply->closed ? close_commit(onu) : 0;
++	errors = 0;
++	if (apply->closed)
++		errors = close_commit(onu);
++	else if (apply->settling && apply->desired.veip_locked)
++		errors = lock_commit(onu);
+ 	if (held || errors)
+ 		goto done;
+ 	if (!apply->settling) {
+@@ -2391,8 +2408,7 @@ static void quiet_end(struct omcid *onu, const char *why)
+ {
+ 	struct apply *apply = &onu->apply;
+ 
+-	if (apply->closed && apply->settling &&
+-	    (!onu->operational || apply->close_failed))
++	if (apply->settling && (!onu->operational || apply->close_failed))
+ 		return;
+ 	if (apply->settling)
+ 		LOG_N("apply: settled after %s, %s", settle_cause(apply), why);
+@@ -2415,12 +2431,16 @@ static void quiet_end(struct omcid *onu, const char *why)
+  */
+ static void quiet_cb(void *priv)
+ {
+-	quiet_end(priv, "the OLT went quiet");
++	struct omcid *onu = priv;
++
++	if (onu->apply.settling && !model_path_complete(&onu->apply.desired))
++		return;
++	quiet_end(onu, "the OLT went quiet");
+ }
+ 
+ /**
+- * cap_cb - the wait for the OLT reached APPLY_SETTLE_MAX_MS after a MIB
+- * reset, or APPLY_CHANGE_MAX_MS after another change
++ * cap_cb - the wait for the OLT reached APPLY_SETTLE_MAX_MS in a settle, or
++ * APPLY_CHANGE_MAX_MS after another change
+  * @priv: the daemon
+  *
+  * Context: the event loop.
+@@ -2437,7 +2457,7 @@ static void settle_begin(struct omcid *onu)
+ 	apply->settling = true;
+ 	apply->scheds_software = 0;
+ 	apply->stats.settles++;
+-	settle_restart(apply);
++	settle_restart(onu);
+ 	LOG_N("apply: settling after %s", settle_cause(apply));
+ }
+ 
+@@ -2449,8 +2469,8 @@ static void settle_begin(struct omcid *onu)
+  * kernel object. Anything it does not explain goes once the OLT has
+  * provisioned again. Until then the reconciler settles: it creates what
+  * the MIB names and deletes nothing. The settle ends APPLY_SETTLE_QUIET_MS
+- * after the last PDU of the OLT's provisioning, or APPLY_SETTLE_MAX_MS
+- * after the reset at the latest.
++ * after the last PDU of the OLT's provisioning, once the MIB names a
++ * complete service path, or APPLY_SETTLE_MAX_MS after the first write.
+  */
+ void apply_arm(struct omcid *onu)
+ {
+@@ -2467,8 +2487,8 @@ void apply_resume(struct omcid *onu)
+ {
+ 	struct apply *apply = &onu->apply;
+ 
+-	if (apply->closed && apply->settling)
+-		settle_restart(apply);
++	if (apply->settling)
++		settle_restart(onu);
+ 	apply_schedule(onu);
+ }
+ 
+@@ -2492,8 +2512,10 @@ void apply_activity(struct omcid *onu, bool mib_changed)
+ 		settle_begin(onu);
+ 	if (!mib_changed && !apply->provisioning)
+ 		return;
+-	if (!apply->provisioning && !apply->settling)
+-		ob_timer_set(apply->cap_timer, APPLY_CHANGE_MAX_MS);
++	if (!apply->provisioning)
++		ob_timer_set(apply->cap_timer, apply->settling ?
++					       APPLY_SETTLE_MAX_MS :
++					       APPLY_CHANGE_MAX_MS);
+ 	apply->provisioning = true;
+ 	ob_timer_set(apply->quiet_timer, APPLY_SETTLE_QUIET_MS);
+ 	if (mib_changed && apply->settling)
+diff --git a/omcid/model/model.c b/omcid/model/model.c
+index 12f30fa..0d40624 100644
+--- a/omcid/model/model.c
++++ b/omcid/model/model.c
+@@ -2103,6 +2103,27 @@ bool model_gem_mapped(const struct desired *desired, uint32_t gem_id)
+ 	return false;
+ }
+ 
++/**
++ * model_path_complete - whether the MIB names a complete service path
++ * @desired: the desired state
++ *
++ * Return: true when frames reach a live upstream GEM port.
++ */
++bool model_path_complete(const struct desired *desired)
++{
++	unsigned int i;
++
++	for (i = 0; i < desired->n_gems; i++) {
++		const struct model_gem *gem = &desired->gems[i];
++
++		if (gem->dir == GEM_DIR_DOWNSTREAM)
++			continue;
++		if (gem->netdev || model_gem_mapped(desired, gem->gem_id))
++			return true;
++	}
++	return false;
++}
++
+ /**
+  * port_mapped - whether an ANI-side port has steering rules
+  * @desired: the desired state, with its steering rules
+diff --git a/omcid/model/model.h b/omcid/model/model.h
+index 8851fdc..c06c68e 100644
+--- a/omcid/model/model.h
++++ b/omcid/model/model.h
+@@ -824,6 +824,7 @@ bool model_port_gem_bridged(const struct desired *desired,
+ 			    uint32_t gem_id);
+ const struct model_bridge *model_veip_bridge(const struct desired *desired);
+ bool model_gem_mapped(const struct desired *desired, uint32_t gem_id);
++bool model_path_complete(const struct desired *desired);
+ const struct model_mapdev *model_mapdev_find(const struct desired *desired,
+ 					     const char *ifname);
+ const struct model_mapdev *model_gem_mapdev(const struct desired *desired,
+diff --git a/omcid/test/test_apply.c b/omcid/test/test_apply.c
+index cf791cb..a6e2253 100644
+--- a/omcid/test/test_apply.c
++++ b/omcid/test/test_apply.c
+@@ -175,6 +175,14 @@ static unsigned int deletes_logged(void)
+ 	       fake_log_count("fq_codel");
+ }
+ 
++static void settle_cap(void)
++{
++	apply_activity(&onu, true);
++	CHECK(fake_timer_armed(onu.apply.cap_timer));
++	CHECK_EQ(fake_timer_ms(onu.apply.cap_timer), APPLY_SETTLE_MAX_MS);
++	fake_timer_fire(onu.apply.cap_timer);
++}
++
+ /**
+  * test_mib_reset - a MIB reset deletes what the MIB no longer explains
+  *
+@@ -196,10 +204,10 @@ static void test_mib_reset(void)
+ 	CHECK_EQ(apply_run(&onu), 0);
+ 	CHECK_EQ(deletes_logged(), 0);
+ 	CHECK(fake.n_gems > 0);
+-	CHECK(fake_timer_armed(onu.apply.cap_timer));
++	CHECK(!fake_timer_armed(onu.apply.cap_timer));
+ 
+ 	fake_backend.log_text[0] = '\0';
+-	fake_timer_fire(onu.apply.cap_timer);
++	settle_cap();
+ 	CHECK(fake_log_has("<5>apply: gem3000 deleted"));
+ 	CHECK(!onu.apply.settling);
+ 	CHECK_EQ(fake.refusals, 0);
+@@ -276,8 +284,9 @@ static void test_mib_reset_settle_cap(void)
+ 	mib_clear(fx_mib);
+ 	mib_init(fx_mib);
+ 	apply_arm(&onu);
+-	CHECK_EQ(fake_timer_ms(onu.apply.cap_timer), APPLY_SETTLE_MAX_MS);
++	CHECK(!fake_timer_armed(onu.apply.cap_timer));
+ 	apply_activity(&onu, true);
++	CHECK_EQ(fake_timer_ms(onu.apply.cap_timer), APPLY_SETTLE_MAX_MS);
+ 	apply_activity(&onu, false);
+ 	CHECK(fake_timer_armed(onu.apply.quiet_timer));
+ 
+@@ -300,7 +309,7 @@ static void test_change_recreate(void)
+ 	setup();
+ 	sfu_fill();
+ 	apply_arm(&onu);
+-	fake_timer_fire(onu.apply.cap_timer);
++	settle_cap();
+ 	CHECK_EQ(fake.n_gems, 1);
+ 	port = mib_inst_find(fx_mib, ME_CLASS_GEM_CTP,
+ 			     onu.apply.desired.gems[0].me_id);
+@@ -332,7 +341,7 @@ static void test_change_delete(void)
+ 	setup();
+ 	sfu_fill();
+ 	apply_arm(&onu);
+-	fake_timer_fire(onu.apply.cap_timer);
++	settle_cap();
+ 	CHECK_EQ(fake.n_gems, 1);
+ 
+ 	mib_clear(fx_mib);
+@@ -747,7 +756,7 @@ static void test_limits_settle(void)
+ 	CHECK_EQ(onu.apply.desired.bridges_unsupported, 1);
+ 	CHECK_EQ(fake_backend.logs[LOG_WARNING], warnings);
+ 
+-	fake_timer_fire(onu.apply.cap_timer);
++	settle_cap();
+ 	CHECK_EQ(onu.apply.limits.bridges, 1);
+ 	CHECK_EQ(fake_backend.logs[LOG_WARNING], warnings + 1);
+ 	mib_clear(fx_mib);
+@@ -1045,7 +1054,7 @@ static void test_filters_of_others(void)
+ 	mib_init(fx_mib);
+ 	apply_arm(&onu);
+ 	CHECK_EQ(apply_run(&onu), 0);
+-	fake_timer_fire(onu.apply.cap_timer);
++	settle_cap();
+ 	CHECK(!onu.apply.settling);
+ 	CHECK_EQ(fake_log_count("clsact-del"), 0);
+ 	CHECK(fake_clsact(lan1));
+@@ -1151,6 +1160,34 @@ static void test_iphost_probes(void)
+ 	mib_clear(fx_mib);
+ }
+ 
++static unsigned int host_ifaces(void)
++{
++	const struct ob_network *net = &fake_backend.network;
++	unsigned int i, n = 0;
++
++	for (i = 0; i < net->n_ifaces; i++)
++		n += net->ifaces[i].role == OB_IFACE_HOST;
++	return n;
++}
++
++static void test_iphost_settle(void)
++{
++	setup();
++	mib_init(fx_mib);
++	CHECK_EQ(apply_run(&onu), 0);
++	CHECK_EQ(host_ifaces(), 0);
++	apply_arm(&onu);
++	iphost_fill(false);
++	apply_activity(&onu, true);
++	CHECK_EQ(apply_run(&onu), 0);
++	CHECK_EQ(fake.n_gems, 1);
++	CHECK_EQ(host_ifaces(), 0);
++	fake_timer_fire(onu.apply.quiet_timer);
++	CHECK(!onu.apply.settling);
++	CHECK_EQ(host_ifaces(), 1);
++	mib_clear(fx_mib);
++}
++
+ /**
+  * test_iphost_bridge - an IP host on a Linux bridge gets its filters
+  *
+@@ -1296,9 +1333,11 @@ static void test_offload_block(void)
+ 
+ 	attr(veip, VEIP_ADMIN_STATE, 1);
+ 	onu.apply.settling = true;
+-	t_block_check(0, 0);
+-	onu.apply.settling = false;
+ 	t_block_check(1, 1);
++	attr(veip, VEIP_ADMIN_STATE, 0);
++	t_block_check(1, 0);
++	attr(veip, VEIP_ADMIN_STATE, 1);
++	onu.apply.settling = false;
+ 	t_block_check(1, 0);
+ 
+ 	attr(onu_g, ONU_G_ADMIN_STATE, 1);
+@@ -1587,7 +1626,7 @@ static void test_sched_software_waits(void)
+ 	CHECK_EQ(apply_audit(&onu), 0);
+ 	apply_scheds_check(&onu);
+ 	CHECK_EQ(onu.apply.scheds_software, 0);
+-	fake_timer_fire(onu.apply.cap_timer);
++	settle_cap();
+ 	notices = fake_backend.logs[LOG_NOTICE];
+ 	fake_timer_fire(onu.apply.audit);
+ 	CHECK_EQ(onu.apply.scheds_software, 1);
+@@ -1664,7 +1703,7 @@ static void test_alloc_swap_settle(void)
+ 	CHECK(apply_run(&onu) > 0);
+ 	CHECK_EQ(fake.tcont_alloc[1], 1024);
+ 	CHECK_EQ(fake.tcont_alloc[2], 1025);
+-	fake_timer_fire(onu.apply.cap_timer);
++	settle_cap();
+ 	CHECK(!onu.apply.settling);
+ 	CHECK_EQ(fake.tcont_alloc[1], 1025);
+ 	CHECK_EQ(fake.tcont_alloc[2], 1024);
+@@ -1709,6 +1748,7 @@ int main(void)
+ 	test_alloc_swap();
+ 	test_alloc_swap_settle();
+ 	test_iphost_probes();
++	test_iphost_settle();
+ 	test_iphost_bridge();
+ 	test_mac_filters();
+ 	test_rate_limit();
+diff --git a/omcid/test/test_model.c b/omcid/test/test_model.c
+index 305a267..f242f6b 100644
+--- a/omcid/test/test_model.c
++++ b/omcid/test/test_model.c
+@@ -1321,6 +1321,36 @@ static void vid_filter_add(uint16_t port_me, uint16_t vid)
+ 	attr(vf, 3, 1);
+ }
+ 
++static bool path_complete(void)
++{
++	static struct desired des;
++
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	return model_path_complete(&des);
++}
++
++static void test_path_complete(void)
++{
++	struct mib_inst *gem, *tcont;
++
++	iphost_fill(false);
++	gem = mib_inst_find(fx_mib, ME_CLASS_GEM_CTP, 3);
++	tcont = mib_inst_find(fx_mib, ME_CLASS_TCONT, 0x8002);
++	CHECK(path_complete());
++
++	attr(gem, 3, GEM_DIR_DOWNSTREAM);
++	CHECK(!path_complete());
++	attr(gem, 3, GEM_DIR_BIDIR);
++	attr(tcont, 1, TCONT_ALLOC_UNASSIGNED);
++	CHECK(!path_complete());
++	attr(tcont, 1, 1283);
++	CHECK(path_complete());
++	mib_inst_delete(fx_mib, mib_inst_find(fx_mib, ME_CLASS_BRIDGE_PORT,
++					      0x0202));
++	CHECK(!path_complete());
++	mib_clear(fx_mib);
++}
++
+ /**
+  * test_iphost - the IP host service
+  *
+@@ -4758,6 +4788,7 @@ int main(void)
+ 	test_control_frames();
+ 	test_color_marking();
+ 	test_sfu();
++	test_path_complete();
+ 	test_iphost();
+ 	test_mcast();
+ 	test_veip_flood();
+diff --git a/omcid/test/test_runtime.c b/omcid/test/test_runtime.c
+index 3c65105..f4b751a 100644
+--- a/omcid/test/test_runtime.c
++++ b/omcid/test/test_runtime.c
+@@ -29,6 +29,8 @@
+ #define T_CLASS_ONU_DATA	2
+ #define T_CLASS_ONU_G		256
+ #define T_IPHOST_ME		1
++#define T_WRITES_BEFORE_PAUSE	3
++#define T_WRITES_OF_PATH	14
+ #define T_ADDRESS		0xc0a80702
+ #define T_EXTRA_ME		0x77
+ #define T_TCONT_ME		0x8000
+@@ -395,40 +397,6 @@ static void test_omcc_request(void)
+ 	t_stop();
+ }
+ 
+-static void t_open_empty(void)
+-{
+-	t_olt_send(T_TCI - 1, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
+-	fake_timer_fire(onu->apply.run);
+-	fake_timer_fire(onu->apply.cap_timer);
+-	CHECK(!onu->apply.closed);
+-	CHECK(!onu->apply.settling);
+-}
+-
+-static void test_change_waits(void)
+-{
+-	uint64_t commits;
+-
+-	t_start(PON_PLOAM_STATE_O5);
+-	t_open_empty();
+-	commits = onu->apply.stats.commits;
+-
+-	t_olt_send(T_TCI, OMCI_MT_GET, T_CLASS_ONU_DATA, 0);
+-	CHECK(!onu->apply.provisioning);
+-	t_olt_send(T_TCI + 1, OMCI_MT_CREATE, ME_CLASS_GEM_CTP, T_EXTRA_ME);
+-	CHECK(mib_inst_find(&onu->omci.mib, ME_CLASS_GEM_CTP, T_EXTRA_ME));
+-	CHECK(onu->apply.provisioning);
+-	CHECK(!onu->apply.settling);
+-	CHECK(!fake_timer_armed(onu->apply.run));
+-	CHECK_EQ(onu->apply.stats.commits, commits);
+-
+-	t_olt_send(T_TCI + 2, OMCI_MT_DELETE, ME_CLASS_GEM_CTP, T_EXTRA_ME);
+-	CHECK_EQ(fake_timer_ms(onu->apply.quiet_timer), APPLY_SETTLE_QUIET_MS);
+-	fake_timer_fire(onu->apply.quiet_timer);
+-	CHECK(!onu->apply.provisioning);
+-	CHECK_EQ(onu->apply.stats.commits, commits + 1);
+-	t_stop();
+-}
+-
+ static const char *const lab_requests[] = {
+ 	"b734480a0100000004",
+ 	"b735480a0100000004",
+@@ -468,6 +436,48 @@ static void t_lab_replay(const char *const *requests, unsigned int count)
+ 	}
+ }
+ 
++static void t_settle_cap(void)
++{
++	t_lab_replay(lab_requests, 1);
++	CHECK(fake_timer_armed(onu->apply.cap_timer));
++	CHECK_EQ(fake_timer_ms(onu->apply.cap_timer), APPLY_SETTLE_MAX_MS);
++	fake_timer_fire(onu->apply.cap_timer);
++}
++
++static void t_open_empty(void)
++{
++	t_olt_send(T_TCI - 1, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	fake_timer_fire(onu->apply.run);
++	t_settle_cap();
++	CHECK(!onu->apply.closed);
++	CHECK(!onu->apply.settling);
++}
++
++static void test_change_waits(void)
++{
++	uint64_t commits;
++
++	t_start(PON_PLOAM_STATE_O5);
++	t_open_empty();
++	commits = onu->apply.stats.commits;
++
++	t_olt_send(T_TCI, OMCI_MT_GET, T_CLASS_ONU_DATA, 0);
++	CHECK(!onu->apply.provisioning);
++	t_olt_send(T_TCI + 1, OMCI_MT_CREATE, ME_CLASS_GEM_CTP, T_EXTRA_ME);
++	CHECK(mib_inst_find(&onu->omci.mib, ME_CLASS_GEM_CTP, T_EXTRA_ME));
++	CHECK(onu->apply.provisioning);
++	CHECK(!onu->apply.settling);
++	CHECK(!fake_timer_armed(onu->apply.run));
++	CHECK_EQ(onu->apply.stats.commits, commits);
++
++	t_olt_send(T_TCI + 2, OMCI_MT_DELETE, ME_CLASS_GEM_CTP, T_EXTRA_ME);
++	CHECK_EQ(fake_timer_ms(onu->apply.quiet_timer), APPLY_SETTLE_QUIET_MS);
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK(!onu->apply.provisioning);
++	CHECK_EQ(onu->apply.stats.commits, commits + 1);
++	t_stop();
++}
++
+ static unsigned int t_egress_filters(void)
+ {
+ 	unsigned int i, n = 0;
+@@ -769,8 +779,8 @@ static void test_closed_empty(void)
+ 	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
+ 	fake_timer_fire(onu->apply.run);
+ 	t_closed_check(true);
+-	CHECK_EQ(fake_timer_ms(onu->apply.cap_timer), APPLY_SETTLE_MAX_MS);
+-	fake_timer_fire(onu->apply.cap_timer);
++	CHECK(!fake_timer_armed(onu->apply.cap_timer));
++	t_settle_cap();
+ 	t_closed_check(false);
+ 	CHECK(!t_pon_drops());
+ 	CHECK(!fake.offload_blocked);
+@@ -915,9 +925,10 @@ static void test_closed_link_loss(void)
+ 	fake_timer_fire(onu->apply.run);
+ 	t_open_check();
+ 	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	t_lab_replay(lab_requests, 1);
+ 	t_ploam(PON_PLOAM_STATE_O1);
+ 	fake_timer_fire(onu->apply.cap_timer);
+-	CHECK(!onu->apply.settling);
++	CHECK(onu->apply.settling);
+ 	t_stop();
+ }
+ 
+@@ -1136,7 +1147,7 @@ static void test_closed_delete_refused(void)
+ 	fake.fail_always[FAKE_OP_FILTER_DEL] = -EINVAL;
+ 	t_lab_start();
+ 	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
+-	fake_timer_fire(onu->apply.cap_timer);
++	t_settle_cap();
+ 	CHECK(onu->apply.closed);
+ 	t_close_failed();
+ 	CHECK_EQ(t_lock_drops(), 2);
+@@ -1164,6 +1175,220 @@ static void test_open_delete_refused(void)
+ 	t_stop();
+ }
+ 
++static void t_kept_check(void)
++{
++	CHECK(onu->apply.settling);
++	CHECK_EQ(fake_log_count("gem-"), 0);
++	CHECK_EQ(fake_log_count("map-"), 0);
++	CHECK_EQ(fake_log_count("tcont-"), 0);
++	CHECK_EQ(fake_log_count("filter-"), 0);
++	CHECK_EQ(fake.n_gems, 1);
++	CHECK_EQ(fake.n_maps, MODEL_PBITS);
++}
++
++static void t_settle_again(void)
++{
++	CHECK(t_lab_open() > 0);
++	fake.n_log = 0;
++	t_olt_send(T_TCI + 1, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	fake_timer_fire(onu->apply.run);
++	t_kept_check();
++}
++
++static void t_settle_end(unsigned int sent)
++{
++	t_lab_replay(lab_requests + sent, ARRAY_SIZE(lab_requests) - sent);
++	t_kept_check();
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK(!onu->apply.settling);
++	CHECK_EQ(fake_log_count("gem-"), 0);
++	CHECK_EQ(fake_log_count("map-"), 0);
++	CHECK_EQ(fake_log_count("tcont-"), 0);
++	t_open_check();
++	t_stop();
++}
++
++static void test_settle_pause(void)
++{
++	unsigned int sent;
++
++	t_settle_again();
++	t_lab_replay(lab_requests, T_WRITES_BEFORE_PAUSE);
++	fake_timer_fire(onu->apply.quiet_timer);
++	t_kept_check();
++	CHECK(!fake_timer_armed(onu->apply.quiet_timer));
++	CHECK(fake_timer_armed(onu->apply.cap_timer));
++	t_settle_end(T_WRITES_BEFORE_PAUSE);
++
++	t_settle_again();
++	for (sent = 1; sent < T_WRITES_OF_PATH; sent++) {
++		t_lab_replay(lab_requests + sent - 1, 1);
++		CHECK(fake_timer_armed(onu->apply.quiet_timer));
++		fake_timer_fire(onu->apply.quiet_timer);
++		t_kept_check();
++	}
++	t_lab_replay(lab_requests + sent - 1, 1);
++	t_kept_check();
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK(!onu->apply.settling);
++	CHECK_EQ(fake_log_count("gem-"), 0);
++	t_stop();
++}
++
++static void test_settle_late_write(void)
++{
++	t_settle_again();
++	CHECK(!fake_timer_armed(onu->apply.quiet_timer));
++	CHECK(!fake_timer_armed(onu->apply.cap_timer));
++	t_olt_send(T_TCI + 2, OMCI_MT_GET, T_CLASS_ONU_DATA, 0);
++	CHECK(!fake_timer_armed(onu->apply.cap_timer));
++	t_lab_replay(lab_requests, 1);
++	CHECK(fake_timer_armed(onu->apply.cap_timer));
++	CHECK_EQ(fake_timer_ms(onu->apply.cap_timer), APPLY_SETTLE_MAX_MS);
++	ob_timer_cancel(onu->apply.cap_timer);
++	t_lab_replay(lab_requests + 1, 1);
++	CHECK(!fake_timer_armed(onu->apply.cap_timer));
++	t_settle_end(2);
++
++	t_settle_again();
++	t_lab_replay(lab_requests, T_WRITES_BEFORE_PAUSE);
++	CHECK(fake_timer_armed(onu->apply.cap_timer));
++	t_olt_send(T_TCI + 3, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	CHECK(!fake_timer_armed(onu->apply.cap_timer));
++	CHECK(!fake_timer_armed(onu->apply.quiet_timer));
++	fake_timer_fire(onu->apply.run);
++	t_settle_end(0);
++}
++
++static void test_settle_closed_pause(void)
++{
++	t_lab_dev(PON_PLOAM_STATE_O5);
++	t_lab_start();
++	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	CHECK(!fake_timer_armed(onu->apply.cap_timer));
++	t_lab_replay(lab_requests, T_WRITES_BEFORE_PAUSE);
++	fake_timer_fire(onu->apply.quiet_timer);
++	t_closed_check(true);
++	CHECK(onu->apply.settling);
++	t_lab_replay(lab_requests + T_WRITES_BEFORE_PAUSE,
++		     ARRAY_SIZE(lab_requests) - T_WRITES_BEFORE_PAUSE);
++	t_closed_check(true);
++	fake_timer_fire(onu->apply.quiet_timer);
++	t_open_check();
++	t_stop();
++}
++
++static void t_settle_locked(void)
++{
++	CHECK(onu->apply.settling);
++	CHECK(t_pon_drops());
++	CHECK(fake.offload_blocked);
++	CHECK_EQ(fake_log_count("gem-"), 0);
++	CHECK_EQ(fake_log_count("map-"), 0);
++	CHECK_EQ(fake_log_count("tcont-"), 0);
++	CHECK_EQ(fake.n_gems, 1);
++	CHECK_EQ(fake.n_maps, MODEL_PBITS);
++}
++
++static void test_settle_onu_lock(void)
++{
++	static const char *const lock[] = { "b736480a01000000020001" };
++
++	t_settle_again();
++	t_lab_replay(lock, 1);
++	CHECK(onu->apply.desired.onu_locked);
++	t_settle_locked();
++	fake_timer_fire(onu->apply.quiet_timer);
++	t_settle_locked();
++	CHECK_EQ(fake_log_count("filter-add"), 2);
++	t_lab_replay(lab_requests, ARRAY_SIZE(lab_requests));
++	CHECK(!onu->apply.desired.onu_locked);
++	CHECK(onu->apply.settling);
++	CHECK_EQ(fake_log_count("gem-"), 0);
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK_EQ(fake_log_count("gem-"), 0);
++	CHECK_EQ(fake_log_count("map-"), 0);
++	CHECK_EQ(fake_log_count("tcont-"), 0);
++	t_open_check();
++	t_stop();
++
++	t_settle_again();
++	t_lab_replay(lock, 1);
++	fake_timer_fire(onu->apply.cap_timer);
++	CHECK(!onu->apply.settling);
++	CHECK_EQ(fake.n_gems, 0);
++	CHECK(t_pon_drops());
++	CHECK(fake.offload_blocked);
++	t_stop();
++}
++
++static void test_settle_veip_lock(void)
++{
++	static const char *const lock[] = { "b748480a0149020180000100" };
++
++	t_settle_again();
++	t_lab_replay(lab_requests, T_WRITES_OF_PATH);
++	t_kept_check();
++	fake.fail_next[FAKE_OP_FILTER_REPLACE] = -EINVAL;
++	t_lab_replay(lock, 1);
++	CHECK(onu->apply.settling);
++	CHECK(!t_pon_drops());
++	CHECK(fake.offload_blocked);
++	CHECK_EQ(fake_log_count("filter-del"), 0);
++	CHECK(fake_timer_armed(onu->apply.retry));
++	fake_timer_fire(onu->apply.retry);
++	t_settle_locked();
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK(!onu->apply.settling);
++	CHECK(t_pon_drops());
++	CHECK(fake.offload_blocked);
++	t_stop();
++}
++
++static void test_settle_link_return(void)
++{
++	t_lab_dev(PON_PLOAM_STATE_O5);
++	t_lab_start();
++	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	t_ploam(PON_PLOAM_STATE_O1);
++	t_ploam(PON_PLOAM_STATE_O5);
++	CHECK(!fake_timer_armed(onu->apply.cap_timer));
++	t_closed_check(true);
++
++	t_lab_replay(lab_requests, ARRAY_SIZE(lab_requests));
++	t_ploam(PON_PLOAM_STATE_O1);
++	fake_timer_fire(onu->apply.quiet_timer);
++	fake_timer_fire(onu->apply.cap_timer);
++	t_closed_check(true);
++	t_ploam(PON_PLOAM_STATE_O5);
++	CHECK(!fake_timer_armed(onu->apply.quiet_timer));
++	CHECK(fake_timer_armed(onu->apply.cap_timer));
++	CHECK_EQ(fake_timer_ms(onu->apply.cap_timer), APPLY_SETTLE_MAX_MS);
++	fake_timer_fire(onu->apply.run);
++	t_closed_check(true);
++	fake_timer_fire(onu->apply.cap_timer);
++	t_open_check();
++	t_stop();
++}
++
++static void test_settle_link_lost(void)
++{
++	t_settle_again();
++	t_lab_replay(lab_requests, T_WRITES_BEFORE_PAUSE);
++	t_ploam(PON_PLOAM_STATE_O1);
++	fake_timer_fire(onu->apply.cap_timer);
++	CHECK(onu->apply.settling);
++	t_ploam(PON_PLOAM_STATE_O5);
++	CHECK(fake_timer_armed(onu->apply.cap_timer));
++	CHECK_EQ(fake_timer_ms(onu->apply.cap_timer), APPLY_SETTLE_MAX_MS);
++	fake_timer_fire(onu->apply.run);
++	t_kept_check();
++	t_olt_send(T_TCI + 2, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	CHECK(!fake_timer_armed(onu->apply.cap_timer));
++	fake_timer_fire(onu->apply.run);
++	t_settle_end(0);
++}
++
+ static void test_lock_drop_refused(void)
+ {
+ 	static const char *const lock[] = { "b748480a0149020180000100" };
+@@ -1209,7 +1434,7 @@ static void test_closed_no_interface(void)
+ 	CHECK(onu->apply.close_failed);
+ 	CHECK(strstr(onu->apply.last_error, "no data interface"));
+ 	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
+-	fake_timer_fire(onu->apply.cap_timer);
++	t_settle_cap();
+ 	CHECK(onu->apply.closed);
+ 	t_stop();
+ }
+@@ -1251,7 +1476,7 @@ static void test_closed_uni(void)
+ 	t_closed_check(true);
+ 	CHECK(fake_filter_find(lan, &seen));
+ 	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
+-	fake_timer_fire(onu->apply.cap_timer);
++	t_settle_cap();
+ 	CHECK(!fake_filter_find(lan, &seen));
+ 	t_stop();
+ }
+@@ -1699,7 +1924,7 @@ static void test_session_retry_late(void)
+ 	t_reason("session-retry");
+ 	fake_timer_fire(onu->session_retry);
+ 	CHECK_EQ(fake.n_dev_set, 1);
+-	fake_timer_fire(onu->apply.cap_timer);
++	t_settle_cap();
+ 	t_reason(NULL);
+ 	t_stop();
+ 
+@@ -1747,7 +1972,7 @@ static void test_session_kept_write(void)
+ 	t_ploam(PON_PLOAM_STATE_O5);
+ 	t_lab_replay(lab_requests, 1);
+ 	CHECK(onu->apply.settling);
+-	fake_timer_fire(onu->apply.quiet_timer);
++	fake_timer_fire(onu->apply.cap_timer);
+ 	t_reason(NULL);
+ 	t_stop();
+ 
+@@ -1769,7 +1994,7 @@ static void test_session_retry_link_loss(void)
+ 	t_reason("session-retry");
+ 	t_lab_replay(lab_requests, 1);
+ 	CHECK(onu->apply.settling);
+-	fake_timer_fire(onu->apply.quiet_timer);
++	fake_timer_fire(onu->apply.cap_timer);
+ 	t_reason(NULL);
+ 	t_stop();
+ }
+@@ -2685,6 +2910,13 @@ int main(void)
+ 	test_closed_drop_refused();
+ 	test_closed_delete_refused();
+ 	test_open_delete_refused();
++	test_settle_pause();
++	test_settle_late_write();
++	test_settle_closed_pause();
++	test_settle_onu_lock();
++	test_settle_veip_lock();
++	test_settle_link_return();
++	test_settle_link_lost();
+ 	test_lock_drop_refused();
+ 	test_open_filter_refused();
+ 	test_closed_no_interface();

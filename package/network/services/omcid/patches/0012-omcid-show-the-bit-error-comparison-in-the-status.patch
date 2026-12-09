@@ -1,0 +1,270 @@
+From acd2b1b6a6581fad4ae0901119cbb961a4707558 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 14:17:50 +0100
+Subject: [PATCH] omcid: show the bit error comparison in the status
+
+Without an alarm nobody could see whether omcid compares the bit errors of
+the downstream with the SF and SD thresholds, or has no counters to compare.
+
+Add the table bit_errors to the status method: the source of the counters
+(fec, gtc or none), the number of intervals compared, and the errors and the
+bits of the last one.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/README.md           | 15 ++++++++++
+ omcid/ber.c               | 21 +++++---------
+ omcid/ber.h               | 24 ++++++++++++++++
+ omcid/pm_source.c         |  1 +
+ omcid/status.c            | 13 +++++++++
+ omcid/test/test_runtime.c | 59 +++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 119 insertions(+), 14 deletions(-)
+
+diff --git a/omcid/README.md b/omcid/README.md
+index 074f631..e3615a0 100644
+--- a/omcid/README.md
++++ b/omcid/README.md
+@@ -382,6 +382,21 @@ ignores.
+ 
+ If the driver has no group `gtc`, the ONU raises neither alarm.
+ 
++### What was compared
++
++The table `bit_errors` of `ubus call omci status` shows the comparison in
++every PON mode:
++
++| Field | Meaning |
++|---|---|
++| `source` | the counters of the last sample: `fec`, `gtc`, or `none` when the kernel gave none for this mode |
++| `intervals` | the intervals compared with the thresholds since omcid started |
++| `errors`, `bits` | the last interval compared |
++
++In O5 `intervals` grows by one every 10 s. If it grows and no alarm is
++raised, the errors are below the thresholds. If it stands still, omcid
++compares nothing, and `errors` and `bits` are old.
++
+ ## Optical alarms
+ 
+ The ANI-G has alarms on the optical levels (ITU-T G.988 clause 9.2.1).
+diff --git a/omcid/ber.c b/omcid/ber.c
+index 0cbd2fc..141bafe 100644
+--- a/omcid/ber.c
++++ b/omcid/ber.c
+@@ -18,18 +18,6 @@
+ #define BER_CLEAR_DECADES		1
+ #define BER_BITS_MIN_EXPONENT		ANI_G_SD_MAX
+ 
+-/**
+- * struct ber_interval - the bit errors of one interval
+- * @errors: the bit errors, as the FEC or the BIP counters estimate them
+- * @bits: the bits received
+- * @bip_frames: the frames that @errors counts BIP errors of, 0 for the FEC
+- */
+-struct ber_interval {
+-	uint64_t errors;
+-	uint64_t bits;
+-	uint64_t bip_frames;
+-};
+-
+ /**
+  * struct ber_alarm - a bit error alarm of the ANI-G
+  * @name: the name in the log
+@@ -220,6 +208,8 @@ static void counters_update(struct omcid *onu, const struct ber_counters *now)
+ 		return;
+ 	if (!interval_get(&last, now, onu->pon.caps.mode, &iv))
+ 		return;
++	onu->ber.interval = iv;
++	onu->ber.intervals++;
+ 	for (i = 0; i < ARRAY_SIZE(ber_alarms); i++)
+ 		alarm_update(onu, ani, &ber_alarms[i], &iv);
+ }
+@@ -253,8 +243,10 @@ void omcid_ber_update(struct omcid *onu, const struct pon_fec_stats *fec)
+ 		.uncorrectable = fec->uncorrectable,
+ 	};
+ 
+-	if (fec_mode_served(onu->pon.caps.mode))
+-		counters_update(onu, &now);
++	if (!fec_mode_served(onu->pon.caps.mode))
++		return;
++	onu->ber.source = BER_SOURCE_FEC;
++	counters_update(onu, &now);
+ }
+ 
+ /**
+@@ -279,6 +271,7 @@ void omcid_ber_gtc_update(struct omcid *onu, const struct pon_tc_stats *tc)
+ 	    !pon_tc_stats_has(tc, PON_TC_STATS_GROUP_GTC,
+ 			      PON_A_GTC_STATS_BIP_ERRORS))
+ 		return;
++	onu->ber.source = BER_SOURCE_GTC;
+ 	counters_update(onu, &now);
+ }
+ 
+diff --git a/omcid/ber.h b/omcid/ber.h
+index 7d1348b..a91fb5a 100644
+--- a/omcid/ber.h
++++ b/omcid/ber.h
+@@ -19,6 +19,24 @@
+ 
+ struct omcid;
+ 
++enum ber_source {
++	BER_SOURCE_NONE,
++	BER_SOURCE_FEC,
++	BER_SOURCE_GTC,
++};
++
++/**
++ * struct ber_interval - the bit errors of one interval
++ * @errors: the bit errors, as the FEC or the BIP counters estimate them
++ * @bits: the bits received
++ * @bip_frames: the frames that @errors counts BIP errors of, 0 for the FEC
++ */
++struct ber_interval {
++	uint64_t errors;
++	uint64_t bits;
++	uint64_t bip_frames;
++};
++
+ struct ber_counters {
+ 	uint64_t blocks;
+ 	uint64_t errors;
+@@ -29,10 +47,16 @@ struct ber_counters {
+  * struct omcid_ber - the state of the bit error alarms
+  * @last: the counters of the call before
+  * @last_set: whether @last holds a reading
++ * @source: the counters of the last sample, none when it had no reading
++ * @interval: the last interval compared with the thresholds
++ * @intervals: the number of intervals compared since the start of omcid
+  */
+ struct omcid_ber {
+ 	struct ber_counters last;
+ 	bool last_set;
++	enum ber_source source;
++	struct ber_interval interval;
++	uint64_t intervals;
+ };
+ 
+ uint64_t omcid_decade(unsigned int exponent);
+diff --git a/omcid/pm_source.c b/omcid/pm_source.c
+index b0fa86d..e2372df 100644
+--- a/omcid/pm_source.c
++++ b/omcid/pm_source.c
+@@ -611,6 +611,7 @@ static void ber_sample(struct omcid *onu)
+ {
+ 	struct pon_tc_stats tc;
+ 
++	onu->ber.source = BER_SOURCE_NONE;
+ 	if (onu->pon.caps.mode != PON_MODE_GPON) {
+ 		if (onu->fec.sampled)
+ 			omcid_ber_update(onu, &onu->fec.sample);
+diff --git a/omcid/status.c b/omcid/status.c
+index 941c1c1..c4d1525 100644
+--- a/omcid/status.c
++++ b/omcid/status.c
+@@ -15,6 +15,12 @@ static const char * const gem_state_names[] = {
+ 	"live", "no-tcont", "unsupported-key-ring", "unsupported-tcont"
+ };
+ 
++static const char * const ber_source_names[] = {
++	[BER_SOURCE_NONE] = "none",
++	[BER_SOURCE_FEC] = "fec",
++	[BER_SOURCE_GTC] = "gtc",
++};
++
+ static const char * const control_names[] = {
+ 	"pass", "drop", "continue", "goto"
+ };
+@@ -123,6 +129,13 @@ static void stats_add(struct omcid *onu)
+ 		ob_msg_string(msg, "last_error", onu->pon.lib.cmd.err_msg);
+ 	ob_msg_table_close(msg, table);
+ 
++	table = ob_msg_table_open(msg, "bit_errors");
++	ob_msg_string(msg, "source", ber_source_names[onu->ber.source]);
++	ob_msg_u64(msg, "intervals", onu->ber.intervals);
++	ob_msg_u64(msg, "errors", onu->ber.interval.errors);
++	ob_msg_u64(msg, "bits", onu->ber.interval.bits);
++	ob_msg_table_close(msg, table);
++
+ 	table = ob_msg_table_open(msg, "rtnl");
+ 	ob_msg_u64(msg, "requests", onu->rtnl.requests);
+ 	ob_msg_u64(msg, "refusals", onu->rtnl.refusals);
+diff --git a/omcid/test/test_runtime.c b/omcid/test/test_runtime.c
+index adea23f..e8b8f0f 100644
+--- a/omcid/test/test_runtime.c
++++ b/omcid/test/test_runtime.c
+@@ -795,6 +795,64 @@ static void test_session_no_record(void)
+ 	rmdir(OMCID_SESSION_RECORD);
+ }
+ 
++static void t_bit_errors(const char *source, uint64_t intervals,
++			 uint64_t errors, uint64_t bits)
++{
++	const struct fake_field *field;
++	struct ob_msg reply;
++
++	CHECK_EQ(fake_method_call("status", NULL, &reply), 0);
++	field = fake_msg_find(&reply, "source");
++	CHECK(field && !strcmp(field->text, source));
++	field = fake_msg_find(&reply, "intervals");
++	CHECK(field && field->value == intervals);
++	field = fake_msg_find(&reply, "errors");
++	CHECK(field && field->value == errors);
++	field = fake_msg_find(&reply, "bits");
++	CHECK(field && field->value == bits);
++}
++
++static void t_gtc_sample(uint64_t frames, uint64_t errors)
++{
++	fake_tc_stat_set(FAKE_TC_KEY(PON_TC_STATS_GROUP_GTC,
++				     PON_A_GTC_STATS_RX_FRAMES), frames);
++	fake_tc_stat_set(FAKE_TC_KEY(PON_TC_STATS_GROUP_GTC,
++				     PON_A_GTC_STATS_BIP_ERRORS), errors);
++	omcid_pm_sample(&onu->omci, true);
++	omcid_pm_sample(&onu->omci, false);
++}
++
++static void test_bit_errors_status(void)
++{
++	t_start(PON_PLOAM_STATE_O5);
++	t_bit_errors("none", 0, 0, 0);
++	onu->pon.caps.mode = PON_MODE_GPON;
++	omcid_pm_sample(&onu->omci, true);
++	t_bit_errors("none", 0, 0, 0);
++	t_gtc_sample(1000, 7);
++	t_bit_errors("gtc", 0, 0, 0);
++	t_gtc_sample(81000, 9);
++	t_bit_errors("gtc", 1, 2, 24883200000ull);
++	t_gtc_sample(82000, 9);
++	t_bit_errors("gtc", 1, 2, 24883200000ull);
++	fake.tc_stats_err = -EINVAL;
++	t_gtc_sample(200000, 9);
++	t_bit_errors("none", 1, 2, 24883200000ull);
++	t_stop();
++
++	t_start(PON_PLOAM_STATE_O5);
++	omcid_pm_sample(&onu->omci, true);
++	t_bit_errors("fec", 0, 0, 0);
++	fake.fec.total_codewords += 50160000;
++	fake.fec.corrected_bytes += 5;
++	omcid_pm_sample(&onu->omci, true);
++	t_bit_errors("fec", 1, 5, 99517440000ull);
++	fake.fec_err = -EIO;
++	omcid_pm_sample(&onu->omci, true);
++	t_bit_errors("none", 1, 5, 99517440000ull);
++	t_stop();
++}
++
+ static void test_gem_encrypted(void)
+ {
+ 	struct pon_gem gem = {
+@@ -1267,6 +1325,7 @@ int main(void)
+ 	test_session_disabled();
+ 	test_session_crash_loop();
+ 	test_session_no_record();
++	test_bit_errors_status();
+ 	test_gem_encrypted();
+ 	test_omcc_gpon();
+ 	test_omcc_reopen();
+-- 
+2.34.1
+

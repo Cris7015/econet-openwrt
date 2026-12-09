@@ -1,0 +1,466 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 17:45:43 +0100
+Subject: [PATCH] omcid: offload the flows under a tagging operation that
+ changes nothing
+
+Every extended VLAN tagging operation (ME 171, ITU-T G.988 clause 9.3.13)
+kept the flows of its GEM ports off the offload. The lab OLT creates one
+whose only rule passes untagged frames unmodified, so no flow of its
+service could be offloaded.
+
+Mark a GEM port only for an operation that can touch a frame:
+- a rule that adds, removes or rewrites a tag or a field of it,
+- a rule that discards, because a flow in the engine passes the filter,
+- a downstream mode that discards the frames that match no rule,
+- a rule tc cannot carry, a rule beyond the table and the enhanced mode.
+
+The default rules that forward unmodified do not count; one that the OLT
+changed counts by its treatment.
+
+A rule that passes its frames has no inverse to apply, so the downstream
+mode counts only when it discards. What tc cannot carry counts, because
+its effect on a frame is not known.
+
+The decision uses the decoding of the tc rules, so tcrules.c exports it
+and the tests that link the model link that file too.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/CMakeLists.txt      |  11 ++-
+ omcid/apply/tcrules.c     |  33 ++++++++
+ omcid/apply/tcrules.h     |   1 +
+ omcid/model/model.c       |   9 ++-
+ omcid/test/test_model.c   | 162 ++++++++++++++++++++++++++++++++++++--
+ omcid/test/test_runtime.c | 100 +++++++++++++++++++++++
+ 6 files changed, 301 insertions(+), 15 deletions(-)
+
+diff --git a/omcid/CMakeLists.txt b/omcid/CMakeLists.txt
+index 625b553..fe57ea4 100644
+--- a/omcid/CMakeLists.txt
++++ b/omcid/CMakeLists.txt
+@@ -156,22 +156,25 @@ if(OMCID_HOST)
+ 		message(FATAL_ERROR "the libnl-tiny headers are required")
+ 	endif()
+ 	add_executable(test-identity test/test_identity.c test/fake_kernel.c identity.c
+-		       apply/pon.c model/model.c)
++		       apply/pon.c apply/tcrules.c model/model.c)
+ 	target_include_directories(test-identity PRIVATE ${LIBNL_TINY_INCLUDE})
+ 	target_link_libraries(test-identity omcicore fakebackend ${UBOX_LIBRARY})
+ 	add_test(NAME identity COMMAND test-identity)
+ 	add_executable(test-ber test/test_ber.c test/fake_kernel.c ber.c optics_alarm.c
+-		       pm_source.c seed.c ethernet.c model/model.c)
++		       pm_source.c seed.c ethernet.c model/model.c
++		       apply/tcrules.c)
+ 	target_link_libraries(test-ber omcicore fakebackend ${UBOX_LIBRARY})
+ 	add_test(NAME ber COMMAND test-ber)
+ 	add_executable(test-optics test/test_optics.c test/fake_kernel.c ber.c
+-		       optics_alarm.c pm_source.c seed.c ethernet.c model/model.c)
++		       optics_alarm.c pm_source.c seed.c ethernet.c model/model.c
++		       apply/tcrules.c)
+ 	target_link_libraries(test-optics omcicore fakebackend ${UBOX_LIBRARY})
+ 	add_test(NAME optics COMMAND test-optics)
+ 	add_executable(test-hwmon test/test_hwmon.c optics.c)
+ 	add_test(NAME hwmon COMMAND test-hwmon)
+ 	add_executable(test-pm-source test/test_pm_source.c test/fake_kernel.c ber.c
+-		       optics_alarm.c pm_source.c seed.c ethernet.c model/model.c)
++		       optics_alarm.c pm_source.c seed.c ethernet.c model/model.c
++		       apply/tcrules.c)
+ 	target_link_libraries(test-pm-source omcicore fakebackend ${UBOX_LIBRARY})
+ 	add_test(NAME pm-source COMMAND test-pm-source)
+ 	add_executable(test-runtime test/test_runtime.c test/fake_kernel.c main.c
+diff --git a/omcid/apply/tcrules.c b/omcid/apply/tcrules.c
+index 95509f0..083b975 100644
+--- a/omcid/apply/tcrules.c
++++ b/omcid/apply/tcrules.c
+@@ -1411,6 +1411,39 @@ static bool downstream_discards(const struct model_vlan *vlan)
+ 	}
+ }
+ 
++static bool rule_passes(const struct model_vlan *vlan,
++			const struct model_vlan_rule *rule)
++{
++	struct rule_treatment treatment;
++	struct rule_filter filter;
++
++	return rule_filter_decode(vlan, rule, &filter) &&
++	       rule_treatment_decode(vlan, rule, &filter, &treatment) &&
++	       treatment_is_noop(&filter, &treatment);
++}
++
++/**
++ * tcrules_vlan_effective - whether a tagging operation touches a frame
++ * @vlan: the extended VLAN tagging operation, ITU-T G.988 clause 9.3.13
++ *
++ * Return: true when @vlan can change or discard a frame in either
++ * direction, false when every frame passes unmodified.
++ */
++bool tcrules_vlan_effective(const struct model_vlan *vlan)
++{
++	unsigned int i;
++
++	if (!vlan->present)
++		return false;
++	if (vlan->enhanced || vlan->rules_dropped || downstream_discards(vlan))
++		return true;
++	for (i = 0; i < vlan->n_rules; i++) {
++		if (!rule_passes(vlan, &vlan->rules[i]))
++			return true;
++	}
++	return false;
++}
++
+ /**
+  * rule_upstream_emit - the upstream filters of one rule
+  * @out: the filters
+diff --git a/omcid/apply/tcrules.h b/omcid/apply/tcrules.h
+index fd00ac1..1779e17 100644
+--- a/omcid/apply/tcrules.h
++++ b/omcid/apply/tcrules.h
+@@ -126,6 +126,7 @@ struct tc_plan {
+ 	unsigned int dropped;
+ };
+ 
++bool tcrules_vlan_effective(const struct model_vlan *vlan);
+ void tcrules_compile(const struct desired *des, struct tc_filters *out);
+ void tcrules_devices_compile(const struct desired *des, struct tc_plan *plan);
+ void tcrules_plan_free(struct tc_plan *plan);
+diff --git a/omcid/model/model.c b/omcid/model/model.c
+index d3d8caa..12f30fa 100644
+--- a/omcid/model/model.c
++++ b/omcid/model/model.c
+@@ -5,6 +5,7 @@
+ 
+ #include <libubox/utils.h>
+ 
++#include "apply/tcrules.h"
+ #include "model/model.h"
+ #include "omci/frame.h"
+ #include "omci/tables.h"
+@@ -2678,7 +2679,8 @@ static void offload_mark(struct desired *desired)
+ 					port->filter.n_entries;
+ 
+ 			veip_filtered |= filtered && port->kind == PORT_VEIP;
+-			if (!port->vlan.present && !steered && !filtered)
++			if (!tcrules_vlan_effective(&port->vlan) && !steered &&
++			    !filtered)
+ 				continue;
+ 			for (gem_index = 0; gem_index < port->n_gems;
+ 			     gem_index++)
+@@ -2687,8 +2689,9 @@ static void offload_mark(struct desired *desired)
+ 		}
+ 	}
+ 
+-	if (!desired->uni_vlan.present && !desired->ani_vlan.present &&
+-	    !veip_filtered && !veip_ports_steered(desired))
++	if (!tcrules_vlan_effective(&desired->uni_vlan) &&
++	    !tcrules_vlan_effective(&desired->ani_vlan) && !veip_filtered &&
++	    !veip_ports_steered(desired))
+ 		return;
+ 
+ 	for (i = 0; i < desired->n_maps; i++)
+diff --git a/omcid/test/test_model.c b/omcid/test/test_model.c
+index 5f431e8..5dfe67d 100644
+--- a/omcid/test/test_model.c
++++ b/omcid/test/test_model.c
+@@ -1962,6 +1962,158 @@ static struct mib_inst *t_veip_evtocd(uint8_t ds_mode)
+ 	return evtocd;
+ }
+ 
++static void t_tpid_rule(uint8_t f_prio, uint8_t f_tpid, uint8_t t_tpid)
++{
++	struct mib_inst *evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++
++	vlan_row(evtocd, 15, 4096, f_prio, 200, f_tpid, 0, 1, 15, 0, 0,
++		 f_prio == 8 ? EVTOCD_PRIO_COPY_INNER : f_prio, 200, t_tpid);
++}
++
++static bool t_evtocd_marks(void)
++{
++	struct desired des;
++	unsigned int i, mapped = 0, marked;
++
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	for (i = 0; i < des.n_gems; i++)
++		mapped += model_gem_mapped(&des, des.gems[i].gem_id);
++	marked = t_maps_marked(&des);
++	CHECK(des.uni_vlan.present);
++	CHECK(mapped > 0);
++	CHECK(marked == 0 || marked == mapped);
++	mib_clear(fx_mib);
++	return marked > 0;
++}
++
++static void test_offload_mark_evtocd(void)
++{
++	static const uint8_t lab_row[EVTOCD_ROW_SIZE] = {
++		0xf0, 0, 0, 0, 0xf0, 0, 0, 0, 0, 0x0f, 0, 0, 0, 0x0f, 0, 0,
++	};
++	struct mib_inst *evtocd;
++	unsigned int i;
++	uint8_t mode;
++
++	for (mode = EVTOCD_DS_INVERSE; mode <= EVTOCD_DS_DISCARD; mode++) {
++		evtocd = t_veip_evtocd(mode);
++		omci_table_defaults(evtocd);
++		mib_row_add(evtocd, EVTOCD_ATTR_ROWS, lab_row,
++			    sizeof(lab_row));
++		CHECK_EQ(t_evtocd_marks(), mode >= EVTOCD_DS_VID_PBIT_DISCARD);
++	}
++
++	t_veip_evtocd(EVTOCD_DS_INVERSE);
++	CHECK(!t_evtocd_marks());
++
++	evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++	vlan_row(evtocd, 15, 4096, 8, 200, 0, 0, 1, 15, 0, 0,
++		 EVTOCD_PRIO_COPY_INNER, EVTOCD_VID_COPY_INNER,
++		 EVTOCD_TPID_COPY_INNER);
++	CHECK(!t_evtocd_marks());
++
++	evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++	vlan_row(evtocd, 15, 4096, 3, 200, EVTOCD_TPID_FILTER_8100, 0, 1, 15, 0,
++		 0, 3, 200, EVTOCD_TPID_8100);
++	CHECK(!t_evtocd_marks());
++
++	evtocd = t_veip_evtocd(EVTOCD_DS_FORWARD);
++	vlan_row(evtocd, 15, 4096, 15, 4096, 0, 0, 0, 15, 0, 0, 0, 100,
++		 EVTOCD_TPID_8100);
++	CHECK(t_evtocd_marks());
++
++	evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++	vlan_row(evtocd, 15, 4096, 8, 200, 0, 0, 1, 15, 0, 0,
++		 EVTOCD_PRIO_COPY_INNER, 300, EVTOCD_TPID_8100);
++	CHECK(t_evtocd_marks());
++
++	evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++	vlan_row(evtocd, 15, 4096, 8, 200, 0, 0, 1, 15, 0, 0, 15, 0, 0);
++	CHECK(t_evtocd_marks());
++
++	evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++	vlan_row(evtocd, 15, 4096, 3, 200, EVTOCD_TPID_FILTER_8100, 0, 1, 15, 0,
++		 0, 5, 200, EVTOCD_TPID_8100);
++	CHECK(t_evtocd_marks());
++
++	evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++	vlan_row(evtocd, 15, 4096, 3, 200, EVTOCD_TPID_FILTER_8100, 0, 1, 15, 0,
++		 0, 3, 200, EVTOCD_TPID_OUTPUT_DEI0);
++	CHECK(t_evtocd_marks());
++
++	evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++	vlan_row(evtocd, 15, 4096, 8, 200, 0, 0, EVTOCD_REMOVE_DISCARD, 15, 0,
++		 0, 15, 0, 0);
++	CHECK(t_evtocd_marks());
++
++	evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++	vlan_row(evtocd, 15, 4096, 14, 4096, 0, 0, EVTOCD_REMOVE_DISCARD, 15, 0,
++		 0, 15, 0, 0);
++	CHECK(t_evtocd_marks());
++
++	evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++	vlan_row(evtocd, 15, 4096, 8, 200, EVTOCD_TPID_FILTER_INPUT_DEI1, 0, 0,
++		 15, 0, 0, 15, 0, 0);
++	CHECK(t_evtocd_marks());
++
++	t_tpid_rule(3, EVTOCD_TPID_FILTER_ANY, EVTOCD_TPID_OUTPUT_DEI0);
++	CHECK(t_evtocd_marks());
++	t_tpid_rule(3, EVTOCD_TPID_FILTER_ANY, EVTOCD_TPID_COPY_INNER);
++	CHECK(!t_evtocd_marks());
++
++	evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++	for (i = 0; i <= MODEL_VLAN_RULES_MAX; i++)
++		vlan_row(evtocd, 15, 4096, 8, 100 + i, 0, 0, 0, 15, 0, 0, 15, 0,
++			 0);
++	CHECK(t_evtocd_marks());
++
++	evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++	attr(evtocd, EVTOCD_ENHANCED_MODE, 1);
++	CHECK(t_evtocd_marks());
++}
++
++static void t_evtocd_add(uint8_t assoc, uint16_t pointer, uint16_t vid)
++{
++	struct mib_inst *me = mib_inst_find(fx_mib, ME_CLASS_EVTOCD, 0x0901);
++
++	if (!me)
++		me = inst(ME_CLASS_EVTOCD, 0x0901);
++	attr(me, 1, assoc);
++	attr(me, 3, 0x8100);
++	attr(me, 4, 0x8100);
++	attr(me, 7, pointer);
++	mib_rows_clear(me, EVTOCD_ATTR_ROWS);
++	vlan_row(me, 15, 4096, 15, 4096, 0, EVTOCD_ETHERTYPE_IPV4, 0, 15, 0, 0,
++		 vid ? 0 : 15, vid, EVTOCD_TPID_8100);
++}
++
++static void test_offload_mark_ani(void)
++{
++	struct desired des;
++
++	sfu_fill();
++	t_evtocd_add(EVTOCD_ASSOC_GEM_IWTP, 2, 0);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	CHECK(port_of(&des.bridges[0], 0x0102)->vlan.present);
++	CHECK(!model_gem_find(&des, 3000)->no_offload);
++	t_evtocd_add(EVTOCD_ASSOC_GEM_IWTP, 2, 100);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	CHECK(model_gem_find(&des, 3000)->no_offload);
++	mib_clear(fx_mib);
++
++	veip_mcast_fill(1);
++	mib_inst_delete(fx_mib, mib_inst_find(fx_mib, ME_CLASS_BRIDGE_PORT,
++					      2310));
++	t_evtocd_add(EVTOCD_ASSOC_GEM_IWTP, 1, 0);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	CHECK(des.ani_vlan.present && !des.uni_vlan.present);
++	CHECK_EQ(t_maps_marked(&des), 0);
++	t_evtocd_add(EVTOCD_ASSOC_GEM_IWTP, 1, 100);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	CHECK(model_gem_find(&des, 2306)->no_offload);
++	mib_clear(fx_mib);
++}
++
+ /**
+  * t_rule_unsupported - how many rules of one row tc cannot carry
+  * @f_prio: the filter inner priority of a single-tag rule
+@@ -4371,14 +4523,6 @@ static void test_copy_tpid(void)
+ 	mib_clear(fx_mib);
+ }
+ 
+-static void t_tpid_rule(uint8_t f_prio, uint8_t f_tpid, uint8_t t_tpid)
+-{
+-	struct mib_inst *evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
+-
+-	vlan_row(evtocd, 15, 4096, f_prio, 200, f_tpid, 0, 1, 15, 0, 0,
+-		 f_prio == 8 ? EVTOCD_PRIO_COPY_INNER : f_prio, 200, t_tpid);
+-}
+-
+ static void t_tpid_check(uint8_t f_prio, uint8_t f_tpid, uint8_t t_tpid,
+ 			 uint16_t written)
+ {
+@@ -4585,6 +4729,8 @@ int main(void)
+ 	test_offload_mark();
+ 	test_offload_mark_ports();
+ 	test_offload_mark_filter();
++	test_offload_mark_evtocd();
++	test_offload_mark_ani();
+ 	test_mapper_downstream_gem();
+ 	test_mapper_null_pointer();
+ 	test_filter_reserved();
+diff --git a/omcid/test/test_runtime.c b/omcid/test/test_runtime.c
+index ee1b2f6..9295fd8 100644
+--- a/omcid/test/test_runtime.c
++++ b/omcid/test/test_runtime.c
+@@ -416,6 +416,105 @@ static void test_change_waits(void)
+ 	t_stop();
+ }
+ 
++static const char *const lab_requests[] = {
++	"b734480a0100000004",
++	"b735480a0100000004",
++	"b736480a0100000002",
++	"b737480a0115000080",
++	"b738480a0106800080000105",
++	"b739440a010c41050105800003800700000000000003",
++	"b73a440a0110020005ee",
++	"b73b440a00820105ffffffffffffffffffffffffffffffffffff01",
++	"b73c440a002d02000001000000280008001e",
++	"b73d440a010a41054105050105000002",
++	"b73e440a002f0105020002030105000000010001",
++	"b73f440a0054010500000000000000000000000000000000000000000000000001",
++	"b740440a002f82010200030b020100000001",
++	"b741480a008201057f8041054105410541054105410541054105",
++	"b742480a0149020180",
++	"b743440a00ab01050a0201",
++	"b745480a00ab01053800810081",
++	"b746480a00ab01050400f0000000f0000000000f0000000f",
++	"b747480a0149020180",
++};
++
++static void t_lab_replay(const char *const *requests, unsigned int count)
++{
++	unsigned int i, at;
++
++	for (i = 0; i < count; i++) {
++		uint8_t pdu[OMCI_BASELINE_LEN] = { 0 };
++
++		for (at = 0; requests[i][at * 2]; at++)
++			CHECK_EQ(sscanf(requests[i] + at * 2, "%2hhx",
++					&pdu[at]), 1);
++		fake_omci_rx_add(pdu, sizeof(pdu));
++		fake_fd_fire(onu->omcc.watch, OB_READ);
++		if (fake_timer_armed(onu->apply.run))
++			fake_timer_fire(onu->apply.run);
++	}
++}
++
++static unsigned int t_egress_filters(void)
++{
++	unsigned int i, n = 0;
++
++	for (i = 0; i < onu->apply.filters.n; i++)
++		n += onu->apply.filters.f[i].dir == OA_EGRESS;
++	return n;
++}
++
++static void test_lab_offload(void)
++{
++	static const char *const tag_added[] = {
++		"b748480a00ab01050400f0000000f0000000000f000000000324",
++	};
++	static const char *const tag_kept[] = {
++		"b749480a00ab01050400f0000000f0000000000f0000000f",
++	};
++	struct pon_dev_info *dev;
++
++	fake_reset();
++	fake_backend_reset();
++	memset(onu, 0, sizeof(*onu));
++	fake_config_set("onu", 0, "serial", T_SERIAL);
++	fake_config_set("veip", 0, "device", "");
++	dev = t_dev(T_DEV_ID, PON_PLOAM_STATE_O5);
++	dev->mode = PON_MODE_GPON;
++	CHECK_EQ(omcid_start(onu, "omci", 0, -1), 0);
++	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	t_lab_replay(lab_requests, ARRAY_SIZE(lab_requests));
++	CHECK_EQ(fake_log_count("gem-new 261"), 1);
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK_EQ(fake_log_count("gem-new"), 1);
++	CHECK_EQ(fake_log_count("gem-del"), 0);
++	CHECK_EQ(fake.n_gems, 1);
++	CHECK_EQ(fake.gems[0].id, 261);
++	CHECK(!fake.gems[0].no_offload);
++	CHECK_EQ(fake.n_maps, MODEL_PBITS);
++	CHECK_EQ(t_egress_filters(), 37);
++	CHECK_EQ(apply_audit(onu), 0);
++
++	fake.n_log = 0;
++	t_lab_replay(tag_added, ARRAY_SIZE(tag_added));
++	CHECK_EQ(fake_log_count("gem-"), 0);
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK_EQ(fake_log_count("map-del 261"), MODEL_PBITS);
++	CHECK_EQ(fake_log_count("gem-del 261"), 1);
++	CHECK_EQ(fake_log_count("gem-new 261"), 1);
++	CHECK(fake.gems[0].no_offload);
++	CHECK_EQ(fake.n_maps, MODEL_PBITS);
++	CHECK_EQ(apply_audit(onu), 0);
++
++	t_lab_replay(tag_kept, ARRAY_SIZE(tag_kept));
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK_EQ(fake_log_count("gem-new 261"), 2);
++	CHECK(!fake.gems[0].no_offload);
++	CHECK_EQ(t_egress_filters(), 37);
++	CHECK_EQ(apply_audit(onu), 0);
++	t_stop();
++}
++
+ /**
+  * test_audit_fails - the audit method answers an error for a failed dump
+  */
+@@ -1602,6 +1701,7 @@ int main(void)
+ 	test_config_password();
+ 	test_omcc_request();
+ 	test_change_waits();
++	test_lab_offload();
+ 	test_audit_fails();
+ 	test_iphost_status_fails();
+ 	test_ploam_mib_reset();

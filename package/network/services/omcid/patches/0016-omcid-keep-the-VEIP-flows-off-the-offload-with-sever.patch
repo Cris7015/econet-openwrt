@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 17:44:04 +0100
+Subject: [PATCH] omcid: keep the VEIP flows off the offload with several
+ ANI-side ports
+
+The mapper of the PON data interface serves the first ANI-side port of
+the VEIP path. tc sends the frames of each further port to a GEM or
+gem-mapper network device. The kernel does not see tc: it takes the GEM
+port of an offloaded flow from the mapper of the data interface, so a
+flow of a further port would leave on a GEM port of the first one.
+
+Mark every GEM port of a steering rule when a port is steered. The GEM
+ports of the data interface need the mark too: the check of a downstream
+flow looks at the mapper of the data interface.
+
+When the last further port goes, the GEM ports lose the mark and omcid
+creates them again, because the kernel does not change a GEM port.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/model/model.c     | 15 ++++++++++++++-
+ omcid/test/test_apply.c | 10 ++++++++--
+ omcid/test/test_model.c | 41 +++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 63 insertions(+), 3 deletions(-)
+
+diff --git a/omcid/model/model.c b/omcid/model/model.c
+index 8a7515e..f0f0f05 100644
+--- a/omcid/model/model.c
++++ b/omcid/model/model.c
+@@ -2624,6 +2624,19 @@ static void gem_no_offload(struct desired *desired, uint32_t gem_id)
+ 		gem->no_offload = true;
+ }
+ 
++static bool veip_ports_steered(const struct desired *desired)
++{
++	unsigned int i;
++
++	if (desired->n_mapdevs)
++		return true;
++	for (i = 0; i < desired->n_gems; i++) {
++		if (desired->gems[i].steered)
++			return true;
++	}
++	return false;
++}
++
+ /**
+  * offload_mark - the GEM ports whose flows stay away from the offload
+  * @desired: the desired state
+@@ -2669,7 +2682,7 @@ static void offload_mark(struct desired *desired)
+ 	}
+ 
+ 	if (!desired->uni_vlan.present && !desired->ani_vlan.present &&
+-	    !veip_filtered)
++	    !veip_filtered && !veip_ports_steered(desired))
+ 		return;
+ 
+ 	for (i = 0; i < desired->n_maps; i++)
+diff --git a/omcid/test/test_apply.c b/omcid/test/test_apply.c
+index 5a6f83c..8b1b338 100644
+--- a/omcid/test/test_apply.c
++++ b/omcid/test/test_apply.c
+@@ -537,7 +537,9 @@ static bool mapdev_redirects(const char *name, const char *target)
+  * device. A second run changes nothing. A
+  * P-bit that moves to another GEM port loses its old rule before it gets
+  * the new one. When the port goes, the device goes and the kernel drops
+- * its rules with it; the rules of the data interface stay.
++ * its rules with it. The three GEM ports lose their offload mark then, so
++ * each is deleted and created again; GEM port 2306 of the data interface
++ * gets its rules back.
+  */
+ static void test_veip_mapdev(void)
+ {
+@@ -570,7 +572,11 @@ static void test_veip_mapdev(void)
+ 					      3000));
+ 	CHECK_EQ(apply_run(&onu), 0);
+ 	CHECK_EQ(fake_log_count("link-del gmap9"), 1);
+-	CHECK_EQ(fake_log_count("map-del"), 0);
++	CHECK_EQ(fake_log_count("map-del 2306"), MODEL_PBITS);
++	CHECK_EQ(fake_log_count("map-del"), MODEL_PBITS);
++	CHECK(before("gem-del 2306", "gem-new 2306"));
++	CHECK(before("gem-new 2306", "map-set 2306"));
++	CHECK_EQ(fake_log_count("gem-new"), 3);
+ 	CHECK_EQ(fake.n_maps, MODEL_PBITS);
+ 	CHECK_EQ(fake.refusals, 0);
+ 	CHECK_EQ(apply_audit(&onu), 0);
+diff --git a/omcid/test/test_model.c b/omcid/test/test_model.c
+index 10be862..67a0c9f 100644
+--- a/omcid/test/test_model.c
++++ b/omcid/test/test_model.c
+@@ -1741,6 +1741,46 @@ static void test_offload_mark(void)
+ 	mib_clear(fx_mib);
+ }
+ 
++static unsigned int t_maps_marked(const struct desired *des)
++{
++	unsigned int i, n = 0;
++
++	for (i = 0; i < des->n_gems; i++)
++		n += model_gem_mapped(des, des->gems[i].gem_id) &&
++		     des->gems[i].no_offload;
++	return n;
++}
++
++static void test_offload_mark_ports(void)
++{
++	struct desired des;
++
++	veip_mcast_fill(1);
++	mib_inst_delete(fx_mib, mib_inst_find(fx_mib, ME_CLASS_BRIDGE_PORT,
++					      2310));
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	CHECK(model_gem_mapped(&des, 2306));
++	CHECK_EQ(t_maps_marked(&des), 0);
++
++	veip_mapper_port_add();
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	CHECK_EQ(des.n_mapdevs, 1);
++	CHECK_EQ(t_maps_marked(&des), 3);
++	CHECK(model_gem_find(&des, 2306)->no_offload);
++	CHECK(model_gem_find(&des, 2331)->no_offload);
++	mib_clear(fx_mib);
++
++	veip_mcast_fill(1);
++	vid_filter_add(2310, 200);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	CHECK_EQ(des.n_mapdevs, 0);
++	CHECK(model_gem_find(&des, 2310)->steered);
++	CHECK_EQ(t_maps_marked(&des), 2);
++	CHECK(model_gem_find(&des, 2306)->no_offload);
++	CHECK(!model_gem_find(&des, 4095)->no_offload);
++	mib_clear(fx_mib);
++}
++
+ /**
+  * test_mapper_downstream_gem - a downstream GEM port on a mapper
+  *
+@@ -4439,6 +4479,7 @@ int main(void)
+ 	test_mcast();
+ 	test_veip_flood();
+ 	test_offload_mark();
++	test_offload_mark_ports();
+ 	test_mapper_downstream_gem();
+ 	test_mapper_null_pointer();
+ 	test_filter_reserved();

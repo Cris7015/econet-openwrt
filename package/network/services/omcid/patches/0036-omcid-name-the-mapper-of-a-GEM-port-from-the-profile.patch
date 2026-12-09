@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 14:51:11 +0100
+Subject: [PATCH] omcid: name the mapper of a GEM port from the profile
+ instance
+
+port_mapdev_add() copied the name of the gem-mapper device into each of
+its GEM ports with snprintf(). Both strings live in struct desired, so
+gcc at -O2 warns that the source may overlap the destination
+(-Wrestrict). Print the name from the 802.1p mapper service profile
+instance into both places instead, with one helper.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/model/model.c | 13 +++++++++----
+ 1 file changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/omcid/model/model.c b/omcid/model/model.c
+index cad6712..ffe7b72 100644
+--- a/omcid/model/model.c
++++ b/omcid/model/model.c
+@@ -2249,6 +2249,11 @@ static void mapper_table_fill(const struct desired *desired,
+ 	}
+ }
+ 
++static void mapdev_name_print(char *name, size_t size, uint16_t me_id)
++{
++	snprintf(name, size, "gmap%u", me_id & 0xff);
++}
++
+ /**
+  * port_mapdev_add - a gem-mapper network device for a mapper port
+  * @desired: the desired state, whose mapper devices grow
+@@ -2270,16 +2275,16 @@ static void port_mapdev_add(struct desired *desired,
+ 	}
+ 	mapdev = &desired->mapdevs[desired->n_mapdevs++];
+ 	mapdev->me_id = port->tp_pointer;
+-	snprintf(mapdev->ifname, sizeof(mapdev->ifname), "gmap%u",
+-		 port->tp_pointer & 0xff);
++	mapdev_name_print(mapdev->ifname, sizeof(mapdev->ifname),
++			  mapdev->me_id);
+ 	mapper_table_fill(desired, port, mapdev);
+ 	for (pbit = 0; pbit < MODEL_PBITS; pbit++) {
+ 		struct model_gem *gem = gem_live_find(desired,
+ 						      mapdev->gem_of_pbit[pbit]);
+ 
+ 		if (gem)
+-			snprintf(gem->mapper, sizeof(gem->mapper), "%s",
+-				 mapdev->ifname);
++			mapdev_name_print(gem->mapper, sizeof(gem->mapper),
++					  mapdev->me_id);
+ 	}
+ }
+ 

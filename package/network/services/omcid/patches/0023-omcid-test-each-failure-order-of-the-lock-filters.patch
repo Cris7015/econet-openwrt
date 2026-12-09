@@ -1,0 +1,224 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 19:13:17 +0100
+Subject: [PATCH] omcid: test each failure order of the lock filters
+
+Let the fake kernel refuse the delete of a filter. Test the close, the
+opening and a lock of the OLT with a refusal at each step: every drop, the
+first or the second drop, the tc dump, and a delete after both drops. In
+each case the old filters or a drop stay in place, and the retry reaches
+the wanted state.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/test/fake_kernel.c  |   7 ++-
+ omcid/test/fake_kernel.h  |   2 +
+ omcid/test/test_runtime.c | 127 ++++++++++++++++++++++++++++++++++----
+ 3 files changed, 121 insertions(+), 15 deletions(-)
+
+diff --git a/omcid/test/fake_kernel.c b/omcid/test/fake_kernel.c
+index 81f4b22..6e29f72 100644
+--- a/omcid/test/fake_kernel.c
++++ b/omcid/test/fake_kernel.c
+@@ -1436,15 +1436,18 @@ int oa_tc_filter_replace(struct pon_nl *nl, unsigned int ifindex,
+  * @ifindex: the device
+  * @filter: the filter
+  *
+- * Return: 0, -ENODEV when the device does not exist, or -ENOENT when it
+- * does not hold the filter.
++ * Return: 0, the injected error, -ENODEV when the device does not exist, or
++ * -ENOENT when it does not hold the filter.
+  */
+ int oa_tc_filter_del(struct pon_nl *nl, unsigned int ifindex,
+ 		     const struct oa_filter_seen *filter)
+ {
+ 	struct fake_tc *tc = tc_of(ifindex);
++	int err = injected(FAKE_OP_FILTER_DEL);
+ 	unsigned int i;
+ 
++	if (err)
++		return err;
+ 	if (!tc)
+ 		return refuse(nl, -ENODEV);
+ 	for (i = 0; i < tc->n_filters; i++) {
+diff --git a/omcid/test/fake_kernel.h b/omcid/test/fake_kernel.h
+index 1c0d0ae..9636ba4 100644
+--- a/omcid/test/fake_kernel.h
++++ b/omcid/test/fake_kernel.h
+@@ -39,6 +39,7 @@
+  * @FAKE_OP_LINKS_DUMP: oa_links_dump()
+  * @FAKE_OP_TC_OBSERVE: oa_tc_observe()
+  * @FAKE_OP_FILTER_REPLACE: oa_tc_filter_replace()
++ * @FAKE_OP_FILTER_DEL: oa_tc_filter_del()
+  * @FAKE_OP_TCONT_SET: pon_tcont_set()
+  * @FAKE_OP_TCONT_DEL: pon_tcont_del()
+  * @FAKE_OP_GEM_NEW: pon_gem_new()
+@@ -57,6 +58,7 @@ enum fake_op {
+ 	FAKE_OP_LINKS_DUMP,
+ 	FAKE_OP_TC_OBSERVE,
+ 	FAKE_OP_FILTER_REPLACE,
++	FAKE_OP_FILTER_DEL,
+ 	FAKE_OP_TCONT_SET,
+ 	FAKE_OP_TCONT_DEL,
+ 	FAKE_OP_GEM_NEW,
+diff --git a/omcid/test/test_runtime.c b/omcid/test/test_runtime.c
+index 41252ce..3c65105 100644
+--- a/omcid/test/test_runtime.c
++++ b/omcid/test/test_runtime.c
+@@ -1058,35 +1058,133 @@ static void test_closed_order(void)
+ 	t_stop();
+ }
+ 
++static unsigned int t_lab_open(void)
++{
++	t_lab_dev(PON_PLOAM_STATE_O5);
++	t_lab_start();
++	t_lab_provision(NULL);
++	t_open_check();
++	return fake_filter_count(onu->pon.caps.ifindex);
++}
++
++static unsigned int t_lock_drops(void)
++{
++	struct oa_tc_observed seen;
++	unsigned int i, drops = 0;
++
++	CHECK_EQ(oa_tc_observe(&onu->rtnl, onu->pon.caps.ifindex, &seen), 0);
++	for (i = 0; i < seen.n_filters; i++)
++		drops += !seen.filters[i].chain &&
++			 seen.filters[i].prio == TC_PRIO_LOCK;
++	return drops;
++}
++
+ static void test_closed_drop_refused(void)
+ {
+-	unsigned int filters, skip;
++	static const struct {
++		enum fake_op op;
++		bool always;
++		unsigned int skip;
++		unsigned int drops;
++	} rows[] = {
++		{ FAKE_OP_FILTER_REPLACE, true, 0, 0 },
++		{ FAKE_OP_FILTER_REPLACE, false, 0, 1 },
++		{ FAKE_OP_FILTER_REPLACE, false, 1, 1 },
++		{ FAKE_OP_TC_OBSERVE, false, 0, 0 },
++	};
++	unsigned int filters, i;
+ 
+-	for (skip = 0; skip < 2; skip++) {
+-		t_lab_dev(PON_PLOAM_STATE_O5);
+-		t_lab_start();
+-		t_lab_provision(NULL);
+-		filters = fake_filter_count(onu->pon.caps.ifindex);
++	for (i = 0; i < ARRAY_SIZE(rows); i++) {
++		filters = t_lab_open();
+ 		t_stop();
+ 		fake.n_log = 0;
+-		fake.fail_skip[FAKE_OP_FILTER_REPLACE] = skip;
+-		fake.fail_next[FAKE_OP_FILTER_REPLACE] = -EINVAL;
+-		if (!skip)
+-			fake.fail_always[FAKE_OP_FILTER_REPLACE] = -EINVAL;
++		fake.fail_skip[rows[i].op] = rows[i].skip;
++		if (rows[i].always)
++			fake.fail_always[rows[i].op] = -EINVAL;
++		else
++			fake.fail_next[rows[i].op] = -EINVAL;
+ 		t_lab_start();
+ 		t_close_failed();
+ 		CHECK_EQ(fake_log_count("filter-del"), 0);
++		CHECK_EQ(t_lock_drops(), rows[i].drops);
+ 		CHECK_EQ(fake_filter_count(onu->pon.caps.ifindex),
+-			 filters + skip);
++			 filters + rows[i].drops);
+ 		CHECK_EQ(fake.n_gems, 1);
+-		fake.fail_always[FAKE_OP_FILTER_REPLACE] = 0;
+-		fake.fail_next[FAKE_OP_FILTER_REPLACE] = 0;
++		fake.fail_always[rows[i].op] = 0;
+ 		fake_timer_fire(onu->apply.retry);
+ 		t_closed_check(true);
+ 		t_stop();
+ 	}
+ }
+ 
++static void test_closed_delete_refused(void)
++{
++	unsigned int filters = t_lab_open();
++
++	t_stop();
++	fake.fail_next[FAKE_OP_FILTER_DEL] = -EINVAL;
++	t_lab_start();
++	t_close_failed();
++	CHECK_EQ(t_lock_drops(), 2);
++	CHECK_EQ(fake_filter_count(onu->pon.caps.ifindex), 3);
++	fake_timer_fire(onu->apply.retry);
++	t_closed_check(true);
++	t_stop();
++
++	CHECK_EQ(t_lab_open(), filters);
++	t_stop();
++	fake.fail_always[FAKE_OP_FILTER_DEL] = -EINVAL;
++	t_lab_start();
++	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	fake_timer_fire(onu->apply.cap_timer);
++	CHECK(onu->apply.closed);
++	t_close_failed();
++	CHECK_EQ(t_lock_drops(), 2);
++	CHECK_EQ(fake_filter_count(onu->pon.caps.ifindex), filters + 2);
++	fake.fail_always[FAKE_OP_FILTER_DEL] = 0;
++	fake_timer_fire(onu->apply.retry);
++	t_closed_check(true);
++	t_stop();
++}
++
++static void test_open_delete_refused(void)
++{
++	t_lab_dev(PON_PLOAM_STATE_O5);
++	t_lab_start();
++	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	t_lab_replay(lab_requests, ARRAY_SIZE(lab_requests));
++	fake.fail_next[FAKE_OP_FILTER_DEL] = -EINVAL;
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK(!onu->apply.closed);
++	CHECK_EQ(t_lock_drops(), 1);
++	CHECK(fake_timer_armed(onu->apply.retry));
++	fake_timer_fire(onu->apply.retry);
++	CHECK_EQ(t_lock_drops(), 0);
++	t_open_check();
++	t_stop();
++}
++
++static void test_lock_drop_refused(void)
++{
++	static const char *const lock[] = { "b748480a0149020180000100" };
++	unsigned int filters = t_lab_open();
++
++	fake.n_log = 0;
++	fake.fail_skip[FAKE_OP_FILTER_REPLACE] = 1;
++	fake.fail_next[FAKE_OP_FILTER_REPLACE] = -EINVAL;
++	t_lab_replay(lock, 1);
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK_EQ(fake_log_count("filter-del"), 0);
++	CHECK_EQ(t_lock_drops(), 1);
++	CHECK_EQ(fake_filter_count(onu->pon.caps.ifindex), filters + 1);
++	CHECK(fake.offload_blocked);
++	fake_timer_fire(onu->apply.retry);
++	CHECK(t_pon_drops());
++	CHECK_EQ(t_lock_drops(), 2);
++	CHECK(fake.offload_blocked);
++	t_stop();
++}
++
+ static void test_open_filter_refused(void)
+ {
+ 	t_lab_dev(PON_PLOAM_STATE_O5);
+@@ -2585,6 +2683,9 @@ int main(void)
+ 	test_closed_filter_refused();
+ 	test_closed_order();
+ 	test_closed_drop_refused();
++	test_closed_delete_refused();
++	test_open_delete_refused();
++	test_lock_drop_refused();
+ 	test_open_filter_refused();
+ 	test_closed_no_interface();
+ 	test_closed_held();

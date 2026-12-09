@@ -1,0 +1,704 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 09:43:19 +0100
+Subject: [PATCH] omcid: keep the highest hardware queue for the control frames
+
+The filters put the control frames on priority 6. A GEM port can use the
+same priority, and the kernel gives it to the forwarded frames of a LAN
+host with a low delay TOS. The driver of the PON cannot tell a control
+frame from these.
+
+Use priority 7, which is TC_PRIO_CONTROL, and hardware queue 7 for the
+control frames alone. The strict priority queues of the OLT start at
+hardware queue 6. A T-CONT has eight queues in the MIB, so the last two
+in the order of their priority share a hardware queue. The scheduler
+counts as unsupported when GEM ports use both. The hardware queue does
+not depend on the GEM ports. Otherwise a new GEM port could move a
+working one, and omcid deletes and creates a GEM port to move it.
+
+One weighted queue below strict ones is now a strict queue. It gives the
+same order, so it no longer counts as unsupported.
+
+An untagged frame behind a mapper that uses several GEM ports takes its
+P-bit as the priority. Add 8 to it, because the mapper reads the priority
+modulo 8 and P-bit 7 would look like a control frame.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/README.md         |  31 +++++--
+ omcid/apply/tcrules.c   |   5 +-
+ omcid/apply/tcrules.h   |   2 +-
+ omcid/model/model.c     | 122 ++++++++++++++++++++------
+ omcid/model/model.h     |   8 +-
+ omcid/test/test_model.c | 189 +++++++++++++++++++++++++++++++++-------
+ 6 files changed, 284 insertions(+), 73 deletions(-)
+
+diff --git a/omcid/README.md b/omcid/README.md
+index ee8cb0b..7cc61d3 100644
+--- a/omcid/README.md
++++ b/omcid/README.md
+@@ -819,8 +819,8 @@ must therefore not declare a device `sfu<n>`.
+   frame that no rule takes. A frame that `gmap<n>` receives goes to the
+   ingress of `pon0`. An untagged frame takes as its priority the
+   queue of its GEM port when the mapper sends that P-bit to the GEM
+-  port, else the lowest P-bit that does. The priority queues and the traffic
+-  schedulers become `ets` under `mq` on `pon0`. The extended VLAN
++  port, else the lowest P-bit that does, plus 8. The priority queues and
++  the traffic schedulers become `ets` under `mq` on `pon0`. The extended VLAN
+   tagging operation becomes flower filters with vlan actions, and the
+   traffic descriptors become policers.
+ - **SFU.** A MAC bridge with a UNI becomes `br-sfu<n>`, with the UNI and
+@@ -916,15 +916,22 @@ Values that depart from the text and stay, as in the vendor stack:
+ 
+ ## Control frames
+ 
+-On the VEIP path omcid puts the frames that keep a service up on queue 6
+-of their T-CONT, one below the queue of the OMCI channel. A full data
+-queue then does not delay them.
++On the VEIP path omcid puts the frames that keep a service up on queue 7
++of their T-CONT. The scheduler serves this queue before the others, and no
++GEM port uses it. A full data queue then does not delay them.
++
++The priority queues (ME 277) of a T-CONT share queues 0 to 6. The MIB has
++eight for each T-CONT, so the last two in the order of their priority share
++a queue. When GEM ports use both, `schedulers_unsupported` in
++`ubus call omci model` counts the T-CONT, and weighted queues add their
++weights. The OLT gets no report of this. The queue of a GEM port does not
++depend on the other GEM ports, so a new one does not move it.
+ 
+ The rules are flower filters on the egress of `pon0`, in chains that a
+ frame reaches after the queue rule and the policer of its GEM port. A frame
+-that matches takes `skb->priority` 6 and passes. ITU-T G.988 asks for no
+-such rule, and the OLT does not provision it; the list and the queue are
+-the choice of omcid.
++that matches takes `skb->priority` 7 and passes. The PON driver reads this
++priority to select the queue. ITU-T G.988 asks for no such rule, and the
++OLT does not provision it; the list and the queue are the choice of omcid.
+ 
+ The list is the one of the Airoha vendor driver, `isPriorityPkt()`:
+ 
+@@ -963,7 +970,13 @@ UDP data frame five.
+ 
+ Limits:
+ 
+-- The GEM network devices `gem<id>` and `iphost<k>` have no such rules.
++- The GEM network devices `gem<id>` and `iphost<k>` have no such rules. All
++  their frames take the queue of the GEM port, PPP LCP, ARP and DHCP too.
++- The list has no MLD, STP, PPP PAP or EAP. The kernel gives MLD and STP
++  frames priority 7, and the queue rule of the GEM port replaces it.
++- An untagged frame behind a mapper with several GEM ports has a priority
++  of 8 to 15. The EcoNet driver sends none of these on queue 7. The Airoha
++  driver reads the priority modulo 8, so there P-bit 7 takes queue 7.
+ - DNS over IPv6 inside a PPPoE session takes the queue only without a
+   tag: flower then sees the ethertype of the packet in the session.
+ - In a tagged HSR, PRP or batman-adv frame flower sees the packet inside,
+diff --git a/omcid/apply/tcrules.c b/omcid/apply/tcrules.c
+index fda75d3..7cad43d 100644
+--- a/omcid/apply/tcrules.c
++++ b/omcid/apply/tcrules.c
+@@ -2202,7 +2202,8 @@ static bool mapdev_uniform(const struct model_mapdev *mapdev)
+  * mapper that sends every P-bit to one GEM port take the queue of their
+  * GEM port. Any other untagged frame takes that queue when the mapper maps
+  * it to the GEM port, else the lowest P-bit that the mapper maps to the
+- * GEM port.
++ * GEM port, plus MODEL_PBITS. The mapper reads the priority modulo
++ * MODEL_PBITS, and no such priority equals TC_CONTROL_PRIORITY.
+  *
+  * Return: the priority, or -1 to leave it.
+  */
+@@ -2219,7 +2220,7 @@ static int map_priority(const struct desired *des, const struct model_map *map,
+ 		return gem->hwq;
+ 	for (pbit = 0; pbit < MODEL_PBITS; pbit++) {
+ 		if (mapdev->gem_of_pbit[pbit] == gem->gem_id)
+-			return pbit;
++			return MODEL_PBITS + pbit;
+ 	}
+ 	return gem->hwq;
+ }
+diff --git a/omcid/apply/tcrules.h b/omcid/apply/tcrules.h
+index 6b54e66..9ea9051 100644
+--- a/omcid/apply/tcrules.h
++++ b/omcid/apply/tcrules.h
+@@ -26,7 +26,7 @@
+ #define TC_PRIO_RULES		0x0010
+ #define TC_CONTROL_VLANS_MAX	2
+ #define TC_VLANS_MAX		2
+-#define TC_CONTROL_PRIORITY	6
++#define TC_CONTROL_PRIORITY	MODEL_QUEUE_CONTROL
+ #define TC_ETS_QUANTUM_PER_WEIGHT	1514
+ 
+ #define TC_CHAIN_UNI		0
+diff --git a/omcid/model/model.c b/omcid/model/model.c
+index fe76b38..27a0834 100644
+--- a/omcid/model/model.c
++++ b/omcid/model/model.c
+@@ -33,13 +33,11 @@ struct forward_op {
+  * struct queue_pick - an upstream priority queue of a T-CONT
+  * @me_id: the priority queue instance
+  * @priority: the priority of the related port field, 0 the highest
+- * @weight: the weight for weighted round robin
+  * @strict: true when the queue is served by strict priority
+  */
+ struct queue_pick {
+ 	uint16_t me_id;
+ 	uint16_t priority;
+-	uint8_t weight;
+ 	bool strict;
+ };
+ 
+@@ -142,6 +140,63 @@ static void tconts_collect(struct mib *mib, struct desired *desired)
+ 	}
+ }
+ 
++static bool queue_in_use(struct mib *mib, uint16_t queue_me)
++{
++	struct mib_inst *inst;
++
++	mib_for_each_inst(mib, inst) {
++		if (inst->class_id == ME_CLASS_GEM_CTP &&
++		    mib_attr_uint(inst, 4) == queue_me)
++			return true;
++	}
++	return false;
++}
++
++static unsigned int queue_weight(struct mib *mib, uint16_t queue_me)
++{
++	unsigned int weight;
++
++	weight = mib_attr_uint(inst_of(mib, ME_CLASS_PRIORITY_QUEUE, queue_me),
++			       8);
++	return weight ? weight : 1;
++}
++
++static void sched_queue_place(struct mib *mib, struct model_sched *sched,
++			      uint16_t queue_me, unsigned int hwq)
++{
++	unsigned int band = sched->nstrict + hwq;
++
++	if (sched->queue_me[hwq]) {
++		sched->shared_me = queue_me;
++		sched->shared_hwq = hwq;
++		return;
++	}
++	sched->queue_me[hwq] = queue_me;
++	if (band < MODEL_QUEUES)
++		sched->quanta[band] = queue_weight(mib, queue_me);
++}
++
++static void sched_share(struct mib *mib, struct desired *desired,
++			struct model_sched *sched)
++{
++	const uint16_t queues[] = {
++		sched->queue_me[sched->shared_hwq], sched->shared_me
++	};
++	unsigned int band = sched->nstrict + sched->shared_hwq;
++	unsigned int i, users = 0, weight = 0;
++
++	for (i = 0; i < ARRAY_SIZE(queues); i++) {
++		if (!queue_in_use(mib, queues[i]))
++			continue;
++		users++;
++		weight += queue_weight(mib, queues[i]);
++	}
++	if (users == ARRAY_SIZE(queues))
++		desired->scheds_unsupported++;
++	if (band < MODEL_QUEUES)
++		sched->quanta[band] = weight > UINT8_MAX ? UINT8_MAX : weight;
++}
++
+ /**
+  * sched_of_tcont - the scheduler of one T-CONT
+  * @mib: the MIB
+@@ -151,9 +206,13 @@ static void tconts_collect(struct mib *mib, struct desired *desired)
+  * The scheduler comes from the upstream priority queues of @entry and the
+  * traffic schedulers they point at. A queue without a traffic scheduler
+  * takes the policy of the T-CONT, ITU-T G.988 clause 9.2.2 attribute 3.
+- * The hardware serves strict queues above weighted ones, so a strict
+- * queue of rank r sits on hardware queue 7 minus r; a weighted queue of
+- * rank r sits on hardware queue r.
++ * The highest hardware queue is strict and carries the control frames
++ * only. The hardware serves strict queues above weighted ones, so a strict
++ * queue of rank r sits on hardware queue 6 minus r; a weighted queue of
++ * rank r sits on hardware queue r. The hardware has no mode for one weighted
++ * queue, so a single one becomes the lowest strict queue. The last two of
++ * eight queues share a hardware queue. The place of a queue does not depend
++ * on the GEM ports, so a new GEM port moves no other one.
+  */
+ static void sched_of_tcont(struct mib *mib, struct desired *desired,
+ 			   const struct model_tcont *entry)
+@@ -163,6 +222,7 @@ static void sched_of_tcont(struct mib *mib, struct desired *desired,
+ 	struct mib_inst *inst;
+ 	struct queue_pick queues[MODEL_QUEUES];
+ 	unsigned int n = 0, i, j, nstrict = 0, strict_rank = 0, wrr_rank = 0;
++	unsigned int wrr_last = 0;
+ 	uint32_t tcont_policy = SCHED_POLICY_STRICT;
+ 
+ 	if (tcont)
+@@ -191,10 +251,7 @@ static void sched_of_tcont(struct mib *mib, struct desired *desired,
+ 			policy = mib_attr_uint(scheduler, SCHED_POLICY);
+ 		queues[n].me_id = inst->instance;
+ 		queues[n].priority = omci_get_u16(related + 2);
+-		queues[n].weight = mib_attr_uint(inst, 8);
+ 		queues[n].strict = policy != SCHED_POLICY_WRR;
+-		if (queues[n].strict)
+-			nstrict++;
+ 		if (mib_attr_uint(inst, QUEUE_COLOR_MARKING))
+ 			desired->colors_unsupported++;
+ 		n++;
+@@ -212,30 +269,33 @@ static void sched_of_tcont(struct mib *mib, struct desired *desired,
+ 		}
+ 	}
+ 
+-	if (nstrict == MODEL_QUEUES - 1) {
+-		desired->scheds_unsupported++;
+-		nstrict = MODEL_QUEUES;
+-		for (i = 0; i < n; i++)
+-			queues[i].strict = true;
+-	}
++	for (i = 0; i < n; i++)
++		nstrict += queues[i].strict;
++	if (nstrict < MODEL_QUEUES_DATA)
++		wrr_last = MODEL_QUEUES_DATA - 1 - nstrict;
+ 
+ 	sched = &desired->scheds[desired->n_scheds++];
+ 	memset(sched, 0, sizeof(*sched));
+ 	sched->tcont_index = entry->index;
+-	sched->nstrict = nstrict;
++	sched->nstrict = wrr_last ? nstrict + 1 : MODEL_QUEUES;
+ 	for (i = 0; i < n; i++) {
+-		unsigned int hwq;
+-
+-		if (queues[i].strict) {
+-			hwq = MODEL_QUEUES - 1 - strict_rank++;
+-		} else {
+-			hwq = wrr_rank++;
+-			sched->quanta[nstrict + hwq] = queues[i].weight ?
+-						       queues[i].weight : 1;
+-		}
+-		sched->queue_me[hwq] = queues[i].me_id;
++		if (!queues[i].strict)
++			continue;
++		sched_queue_place(mib, sched, queues[i].me_id,
++				  strict_rank < MODEL_QUEUES_DATA ?
++				  MODEL_QUEUES_DATA - 1 - strict_rank : 0);
++		strict_rank++;
+ 	}
+-	for (i = nstrict; i < MODEL_QUEUES; i++) {
++	for (i = 0; i < n; i++) {
++		if (queues[i].strict)
++			continue;
++		sched_queue_place(mib, sched, queues[i].me_id,
++				  wrr_rank < wrr_last ? wrr_rank : wrr_last);
++		wrr_rank++;
++	}
++	if (sched->shared_me)
++		sched_share(mib, desired, sched);
++	for (i = sched->nstrict; i < MODEL_QUEUES; i++) {
+ 		if (!sched->quanta[i])
+ 			sched->quanta[i] = 1;
+ 	}
+@@ -265,9 +325,15 @@ static int hwq_of_queue(struct desired *desired, uint16_t queue_me)
+ {
+ 	unsigned int i, j;
+ 
++	if (!(queue_me & QUEUE_UPSTREAM))
++		return -1;
+ 	for (i = 0; i < desired->n_scheds; i++) {
+-		for (j = 0; j < MODEL_QUEUES; j++) {
+-			if (desired->scheds[i].queue_me[j] == queue_me)
++		const struct model_sched *sched = &desired->scheds[i];
++
++		if (sched->shared_me == queue_me)
++			return sched->shared_hwq;
++		for (j = 0; j < MODEL_QUEUES_DATA; j++) {
++			if (sched->queue_me[j] == queue_me)
+ 				return j;
+ 		}
+ 	}
+diff --git a/omcid/model/model.h b/omcid/model/model.h
+index 464ef57..96592a7 100644
+--- a/omcid/model/model.h
++++ b/omcid/model/model.h
+@@ -20,6 +20,8 @@
+ #define MODEL_MAP_MAX		64
+ #define MODEL_VID_MAX		12
+ #define MODEL_QUEUES		8
++#define MODEL_QUEUES_DATA	7
++#define MODEL_QUEUE_CONTROL	7
+ #define MODEL_VLAN_RULES_MAX	EVTOCD_ROWS_MAX
+ #define MODEL_BRIDGE_MAX	4
+ #define MODEL_BRIDGE_PORTS_MAX	8
+@@ -499,13 +501,17 @@ struct model_mapper {
+  * @nstrict: the number of strict priority hardware queues, the highest
+  * @quanta: the weights; entry @nstrict + r holds that of the weighted
+  *	    queue of rank r
+- * @queue_me: the priority queue instance on each hardware queue
++ * @queue_me: the priority queue instance on each hardware queue, 0 for none
++ * @shared_me: a priority queue instance that shares a hardware queue, or 0
++ * @shared_hwq: the hardware queue of @shared_me
+  */
+ struct model_sched {
+ 	uint32_t tcont_index;
+ 	uint8_t nstrict;
+ 	uint8_t quanta[MODEL_QUEUES];
+ 	uint16_t queue_me[MODEL_QUEUES];
++	uint16_t shared_me;
++	uint8_t shared_hwq;
+ };
+ 
+ /**
+diff --git a/omcid/test/test_model.c b/omcid/test/test_model.c
+index e3f2064..6bf6a99 100644
+--- a/omcid/test/test_model.c
++++ b/omcid/test/test_model.c
+@@ -238,9 +238,11 @@ static const struct tc_filters *t_device(const char *name)
+ /**
+  * test_sched_strict - a strict priority traffic scheduler
+  *
+- * The queues come in reverse order of their instances, the priority map
+- * follows them and the GEM port takes the queue its traffic management
+- * pointer names. The traffic descriptor polices upstream only.
++ * The control frames have the highest hardware queue. The other queues come
++ * in reverse order of their instances, and the last two share the lowest.
++ * The priority map follows them and the GEM port takes the queue its
++ * traffic management pointer names. The traffic descriptor polices upstream
++ * only.
+  */
+ static void test_sched_strict(void)
+ {
+@@ -256,8 +258,11 @@ static void test_sched_strict(void)
+ 	CHECK_EQ(des.n_scheds, 1);
+ 	CHECK_EQ(des.scheds[0].tcont_index, 1);
+ 	CHECK_EQ(des.scheds[0].nstrict, 8);
+-	for (i = 0; i < 8; i++)
+-		CHECK_EQ(des.scheds[0].queue_me[7 - i], 0x8008 + i);
++	CHECK_EQ(des.scheds[0].queue_me[MODEL_QUEUE_CONTROL], 0);
++	for (i = 0; i < 7; i++)
++		CHECK_EQ(des.scheds[0].queue_me[6 - i], 0x8008 + i);
++	CHECK_EQ(des.scheds[0].shared_me, 0x800f);
++	CHECK_EQ(des.scheds[0].shared_hwq, 0);
+ 	tcrules_priomap(&des.scheds[0], priomap);
+ 	for (i = 0; i < 8; i++)
+ 		CHECK_EQ(priomap[i], 7 - i);
+@@ -265,7 +270,7 @@ static void test_sched_strict(void)
+ 	CHECK_EQ(des.n_gems, 1);
+ 	CHECK_EQ(des.gems[0].gem_id, 2306);
+ 	CHECK_EQ(des.gems[0].state, GEM_STATE_LIVE);
+-	CHECK_EQ(des.gems[0].hwq, 3);
++	CHECK_EQ(des.gems[0].hwq, 2);
+ 	CHECK(des.gems[0].police_us_set);
+ 	CHECK_EQ(des.gems[0].police_us.cir, 100000);
+ 	CHECK(!des.gems[0].police_ds_set);
+@@ -355,7 +360,7 @@ static void test_tcont_beyond(void)
+  * test_sched_wrr - a weighted round robin traffic scheduler
+  *
+  * The queues keep the order of their instances with their weights as
+- * quanta; the priority map is the identity.
++ * quanta, below the strict queue of the control frames.
+  */
+ static void test_sched_wrr(void)
+ {
+@@ -367,14 +372,18 @@ static void test_sched_wrr(void)
+ 	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 
+ 	CHECK_EQ(des.n_scheds, 1);
+-	CHECK_EQ(des.scheds[0].nstrict, 0);
+-	for (i = 0; i < 8; i++) {
++	CHECK_EQ(des.scheds[0].nstrict, 1);
++	for (i = 0; i < 6; i++) {
+ 		CHECK_EQ(des.scheds[0].queue_me[i], 0x8008 + i);
+-		CHECK_EQ(des.scheds[0].quanta[i], i + 1);
++		CHECK_EQ(des.scheds[0].quanta[1 + i], i + 1);
+ 	}
++	CHECK_EQ(des.scheds[0].queue_me[6], 0x800e);
++	CHECK_EQ(des.scheds[0].shared_me, 0x800f);
++	CHECK_EQ(des.scheds[0].shared_hwq, 6);
+ 	tcrules_priomap(&des.scheds[0], priomap);
+-	for (i = 0; i < 8; i++)
+-		CHECK_EQ(priomap[i], i);
++	CHECK_EQ(priomap[TC_CONTROL_PRIORITY], 0);
++	for (i = 0; i < 7; i++)
++		CHECK_EQ(priomap[i], i + 1);
+ 	CHECK_EQ(des.gems[0].hwq, 4);
+ 	mib_clear(fx_mib);
+ }
+@@ -399,7 +408,7 @@ static void test_sched_tcont_policy(void)
+ 		     7, 0);
+ 	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.n_scheds, 1);
+-	CHECK_EQ(des.scheds[0].nstrict, 0);
++	CHECK_EQ(des.scheds[0].nstrict, 1);
+ 
+ 	attr(tcont, TCONT_POLICY, SCHED_POLICY_STRICT);
+ 	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+@@ -435,15 +444,129 @@ static void test_sched_vendor_seed(void)
+ 		attr(mib_inst_find(fx_mib, ME_CLASS_PRIORITY_QUEUE, 0x8008 + i),
+ 		     7, 0x8001);
+ 	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+-	CHECK_EQ(des.scheds[0].nstrict, 4);
++	CHECK_EQ(des.scheds[0].nstrict, 5);
+ 	tcrules_ets(&des.scheds[0], &ets);
+-	for (i = 4; i < 8; i++) {
+-		CHECK_EQ(des.scheds[0].quanta[i], i + 1);
+-		CHECK_EQ(ets.quanta[i], (i + 1) * TC_ETS_QUANTUM_PER_WEIGHT);
++	for (i = 5; i < 7; i++) {
++		CHECK_EQ(des.scheds[0].quanta[i], i);
++		CHECK_EQ(ets.quanta[i], i * TC_ETS_QUANTUM_PER_WEIGHT);
++	}
++	mib_clear(fx_mib);
++}
++
++static void t_gem_per_queue(unsigned int first, unsigned int n)
++{
++	unsigned int i;
++
++	for (i = 0; i < n; i++) {
++		struct mib_inst *ctp;
++
++		ctp = mib_inst_find(fx_mib, ME_CLASS_GEM_CTP, 1 + i);
++		if (!ctp)
++			ctp = inst(ME_CLASS_GEM_CTP, 1 + i);
++		attr(ctp, 1, 2306 + i);
++		attr(ctp, 2, 0x8001);
++		attr(ctp, 3, GEM_DIR_BIDIR);
++		attr(ctp, 4, 0x8008 + first + i);
++	}
++}
++
++static int t_hwq_of_gem(const struct desired *des, uint16_t gem_id)
++{
++	unsigned int i;
++
++	for (i = 0; i < des->n_gems; i++) {
++		if (des->gems[i].gem_id == gem_id)
++			return des->gems[i].hwq;
+ 	}
++	return -1;
++}
++
++static void test_control_queue(void)
++{
++	static const uint8_t strict_hwq[] = { 6, 5, 4, 3, 2, 1, 0, 0 };
++	static const uint8_t wrr_hwq[] = { 0, 1, 2, 3, 4, 5, 6, 6 };
++	struct desired des;
++	unsigned int i;
++
++	mib_fill(SCHED_POLICY_STRICT);
++	t_gem_per_queue(0, 8);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	CHECK_EQ(des.n_gems, 8);
++	for (i = 0; i < 8; i++)
++		CHECK_EQ(t_hwq_of_gem(&des, 2306 + i), strict_hwq[i]);
++	CHECK_EQ(des.scheds[0].nstrict, 8);
++	CHECK_EQ(des.scheds_unsupported, 1);
++
++	attr(mib_inst_find(fx_mib, ME_CLASS_GEM_CTP, 1), 4, 0);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	CHECK_EQ(t_hwq_of_gem(&des, 2306), -1);
++	mib_clear(fx_mib);
++
++	mib_fill(SCHED_POLICY_WRR);
++	t_gem_per_queue(0, 8);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	for (i = 0; i < 8; i++)
++		CHECK_EQ(t_hwq_of_gem(&des, 2306 + i), wrr_hwq[i]);
++	CHECK_EQ(des.scheds[0].nstrict, 1);
++	CHECK_EQ(des.scheds[0].quanta[7], 7 + 8);
++	CHECK_EQ(des.scheds_unsupported, 1);
++
++	attr(mib_inst_find(fx_mib, ME_CLASS_GEM_CTP, 7), 4, 0x8008);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	CHECK_EQ(des.scheds[0].quanta[7], 8);
++	CHECK_EQ(des.scheds_unsupported, 0);
++
++	t_gem_per_queue(0, 8);
++	attr(mib_inst_find(fx_mib, ME_CLASS_TCONT, 0x8001), TCONT_POLICY,
++	     SCHED_POLICY_STRICT);
++	for (i = 0; i < 7; i++)
++		attr(mib_inst_find(fx_mib, ME_CLASS_PRIORITY_QUEUE, 0x8008 + i),
++		     7, 0);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	CHECK_EQ(des.scheds[0].nstrict, 8);
++	for (i = 0; i < 8; i++)
++		CHECK_EQ(t_hwq_of_gem(&des, 2306 + i), strict_hwq[i]);
++	CHECK_EQ(des.scheds_unsupported, 1);
+ 	mib_clear(fx_mib);
+ }
+ 
++static void t_queue_stable_check(uint8_t policy)
++{
++	struct desired des;
++	unsigned int first, added;
++
++	for (first = 0; first < 8; first++) {
++		for (added = 0; added < 8; added++) {
++			int hwq;
++
++			if (added == first)
++				continue;
++			mib_fill(policy);
++			t_gem_per_queue(first, 1);
++			model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++			CHECK_EQ(des.scheds_unsupported, 0);
++			hwq = t_hwq_of_gem(&des, 2306);
++			CHECK(hwq >= 0 && hwq < MODEL_QUEUE_CONTROL);
++
++			t_gem_per_queue(first, 2);
++			attr(mib_inst_find(fx_mib, ME_CLASS_GEM_CTP, 2), 4,
++			     0x8008 + added);
++			model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++			CHECK_EQ(des.n_gems, 2);
++			CHECK_EQ(t_hwq_of_gem(&des, 2306), hwq);
++			CHECK_EQ(des.scheds_unsupported,
++				 first >= 6 && added >= 6);
++			mib_clear(fx_mib);
++		}
++	}
++}
++
++static void test_queue_stable(void)
++{
++	t_queue_stable_check(SCHED_POLICY_STRICT);
++	t_queue_stable_check(SCHED_POLICY_WRR);
++}
++
+ /**
+  * test_vlan_rules - the tagging rules of the VEIP service
+  *
+@@ -575,7 +698,7 @@ static void test_queue_rules(void)
+ 			continue;
+ 		queue_filters++;
+ 		CHECK(!fs.f[i].police_set);
+-		CHECK_EQ(fs.f[i].priority, 3);
++		CHECK_EQ(fs.f[i].priority, 2);
+ 		CHECK_EQ(fs.f[i].control, OA_CTL_GOTO_CHAIN);
+ 		CHECK_EQ(fs.f[i].goto_chain, TC_CHAIN_GEM_BASE);
+ 	}
+@@ -826,7 +949,7 @@ static int t_control_walk(const struct tc_filters *fs,
+  *
+  * Each entry of control_wants stands for one filter per number of tags.
+  *
+- * Return: 6 for a control frame, else -1.
++ * Return: TC_CONTROL_PRIORITY for a control frame, else -1.
+  */
+ static int t_control_wanted(const struct t_frame *frame, int vlans_min)
+ {
+@@ -849,7 +972,7 @@ static int t_control_wanted(const struct t_frame *frame, int vlans_min)
+ 		};
+ 
+ 		if (t_filter_hit(&match, frame))
+-			return 6;
++			return TC_CONTROL_PRIORITY;
+ 	}
+ 	return -1;
+ }
+@@ -992,7 +1115,7 @@ static void t_control_entries_check(const struct tc_filters *fs)
+ 		};
+ 
+ 		CHECK_EQ(t_control_walk(fs, &frame, &lookups),
+-			 frame.vlans > 2 ? -1 : 6);
++			 frame.vlans > 2 ? -1 : TC_CONTROL_PRIORITY);
+ 	}
+ }
+ 
+@@ -1074,7 +1197,7 @@ static unsigned int control_filters(const struct tc_filters *fs)
+ /**
+  * test_control_frames - control frames go to a high priority queue
+  *
+- * The VEIP service gives each control frame with 0, 1 or 2 tags priority 6
++ * The VEIP service gives each control frame with 0, 1 or 2 tags priority 7
+  * and leaves every other frame alone. The SFU bridge gets no control
+  * filters; the VEIP bridge with a flood GEM port gets all of them. The
+  * control frames take their queue in chains of their own that the frames
+@@ -1137,7 +1260,7 @@ static void test_color_marking(void)
+ 	attr(mib_inst_find(fx_mib, ME_CLASS_PRIORITY_QUEUE, 0x8008), 16, 4);
+ 	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.colors_unsupported, 2);
+-	CHECK_EQ(des.gems[0].hwq, 3);
++	CHECK_EQ(des.gems[0].hwq, 2);
+ 	tcrules_compile(&des, &color_after);
+ 	CHECK_EQ(color_after.n, color_before.n);
+ 	CHECK_MEM(color_after.f, color_before.f, sizeof(color_before.f));
+@@ -3922,7 +4045,7 @@ static void test_handle_content(void)
+ 	CHECK(before);
+ 	attr(mib_inst_find(fx_mib, ME_CLASS_GEM_CTP, 1), 4, 0x800d);
+ 	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+-	CHECK_EQ(des.gems[0].hwq, 2);
++	CHECK_EQ(des.gems[0].hwq, 1);
+ 	tcrules_compile(&des, &queue_fs);
+ 	CHECK(t_handle(filter_find(&queue_fs, OA_EGRESS, TC_CHAIN_QUEUE, 0, -1,
+ 				   -1)) != before);
+@@ -4627,17 +4750,17 @@ static void test_untagged_priority(void)
+ 		CHECK_EQ(des.veip_mapper.gem_of_pbit[pbit],
+ 			 pbit < 4 ? 2306 : 2307);
+ 	gem = model_gem_find(&des, 2307);
+-	CHECK(gem && gem->hwq == 6);
++	CHECK(gem && gem->hwq == 5);
+ 
+ 	tcrules_compile(&des, &fs);
+ 	filter = t_steer(&fs, 0, t_gem_chain(&des, 2307));
+ 	CHECK(filter);
+ 	if (filter)
+-		CHECK_EQ(filter->priority, 6);
++		CHECK_EQ(filter->priority, 5);
+ 	filter = filter_find(&fs, OA_EGRESS, TC_CHAIN_QUEUE, 1, -1, 4);
+ 	CHECK(filter);
+ 	if (filter) {
+-		CHECK_EQ(filter->priority, 6);
++		CHECK_EQ(filter->priority, 5);
+ 		CHECK_EQ(filter->goto_chain, t_gem_chain(&des, 2307));
+ 	}
+ 	t_control_check(&fs, 1);
+@@ -4645,12 +4768,12 @@ static void test_untagged_priority(void)
+ 	attr(ctp, 4, 0x800e);
+ 	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	gem = model_gem_find(&des, 2307);
+-	CHECK(gem && gem->hwq == 1);
++	CHECK(gem && gem->hwq == 0);
+ 	tcrules_compile(&des, &fs);
+ 	filter = t_steer(&fs, 0, t_gem_chain(&des, 2307));
+ 	CHECK(filter);
+ 	if (filter)
+-		CHECK_EQ(filter->priority, 4);
++		CHECK_EQ(filter->priority, MODEL_PBITS + 4);
+ 
+ 	attr(me, 10, MAPPER_UNMARKED_DSCP);
+ 	t_dscp_map_fill(dscp_map);
+@@ -4660,13 +4783,13 @@ static void test_untagged_priority(void)
+ 	filter = t_dscp_filter(&fs, 40);
+ 	CHECK(filter);
+ 	if (filter) {
+-		CHECK_EQ(filter->priority, 4);
++		CHECK_EQ(filter->priority, MODEL_PBITS + 4);
+ 		CHECK_EQ(filter->goto_chain, t_gem_chain(&des, 2307));
+ 	}
+ 	filter = t_dscp_filter(&fs, 16);
+ 	CHECK(filter);
+ 	if (filter) {
+-		CHECK_EQ(filter->priority, 3);
++		CHECK_EQ(filter->priority, 2);
+ 		CHECK_EQ(filter->goto_chain, t_gem_chain(&des, 2306));
+ 	}
+ 	mib_clear(fx_mib);
+@@ -4759,7 +4882,7 @@ static void test_veip_mapdev(void)
+ 	filter = t_steer(&fs, 0, t_gem_chain(&des, 2331));
+ 	CHECK(filter);
+ 	if (filter)
+-		CHECK_EQ(filter->priority, 4);
++		CHECK_EQ(filter->priority, MODEL_PBITS + 4);
+ 	tcrules_devices_compile(&des, &plan);
+ 	CHECK(t_device("gmap9"));
+ 	mib_clear(fx_mib);
+@@ -5003,6 +5126,8 @@ int main(void)
+ 	test_sched_wrr();
+ 	test_sched_tcont_policy();
+ 	test_sched_vendor_seed();
++	test_control_queue();
++	test_queue_stable();
+ 	test_vlan_rules();
+ 	test_queue_rules();
+ 	test_control_frames();
+-- 
+2.34.1
+

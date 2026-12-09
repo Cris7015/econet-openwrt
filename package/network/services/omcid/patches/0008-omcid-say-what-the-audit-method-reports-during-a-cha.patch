@@ -1,0 +1,31 @@
+From 8c05a89da3233b06386f5d06aeb8a94872b54e5e Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 14:05:48 +0100
+Subject: [PATCH] omcid: say what the audit method reports during a change
+
+The audit method compares the kernel with the MIB of that moment, also while
+the reconciler waits for the OLT to finish a change. Document that the
+mismatches it reports then go with the next run.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/README.md | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/omcid/README.md b/omcid/README.md
+index 4461ecc..1d4e42e 100644
+--- a/omcid/README.md
++++ b/omcid/README.md
+@@ -862,6 +862,9 @@ the kernel with its counters. An object the OLT only deletes goes at the
+ end of the wait. The `held` counter of `status` counts the runs that did
+ not take place.
+ 
++`ubus call omci audit` also answers during this wait. It can then report
++mismatches that the next run removes.
++
+ The filters omcid installs carry the tc cookie `omcid` on their gact
+ action. omcid deletes only flower filters with that cookie. The filters
+ of other users of a port stay, also after a MIB reset.
+-- 
+2.34.1
+

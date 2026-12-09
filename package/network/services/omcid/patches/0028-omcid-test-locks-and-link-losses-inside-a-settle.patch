@@ -1,0 +1,173 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 07:35:55 +0100
+Subject: [PATCH] omcid: test locks and link losses inside a settle
+
+Five scenarios of the review of the settle: a vendor id that a link loss
+forgets, a lock on an Adtran OLT up to the time limit, a lock that the OLT
+takes back, a refused drop filter, and a lock that a second MIB reset
+leaves behind.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/test/test_runtime.c | 136 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 136 insertions(+)
+
+diff --git a/omcid/test/test_runtime.c b/omcid/test/test_runtime.c
+index 302f566..4923f96 100644
+--- a/omcid/test/test_runtime.c
++++ b/omcid/test/test_runtime.c
+@@ -1557,6 +1557,137 @@ static void test_change_encryption(void)
+ 	t_stop();
+ }
+ 
++static void test_settle_vendor_forgotten(void)
++{
++	t_adtran_start(QUIRK_AS_BUILT);
++	t_lab_replay(lab_requests, T_WRITES_BEFORE_PAUSE);
++	CHECK(quirk(&onu->omci.mib, QUIRK_SETTLE_ALARMS));
++	t_ploam(PON_PLOAM_STATE_O1);
++	t_ploam(PON_PLOAM_STATE_O5);
++	t_olt_send(T_TCI + 5, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	t_lab_replay(lab_requests, ARRAY_SIZE(lab_requests));
++	CHECK_EQ(quirk_olt_vendor(&onu->omci.mib), 0);
++	CHECK(!quirk(&onu->omci.mib, QUIRK_SETTLE_ALARMS));
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK(!onu->apply.settling);
++	t_open_check();
++	t_adtran_stop();
++}
++
++static void test_settle_alarms_lock_limit(void)
++{
++	static const char *const lock[] = { "c003480a01000000020001" };
++
++	t_adtran_start(QUIRK_FORCE_ON);
++	t_lab_replay(lab_requests, ARRAY_SIZE(lab_requests));
++	t_lab_replay(get_alarms, 1);
++	fake_timer_fire(onu->apply.quiet_timer);
++	t_open_check();
++	fake.n_log = 0;
++	t_olt_send(T_TCI + 6, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	t_lab_replay(lock, 1);
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK(onu->apply.desired.onu_locked);
++	t_settle_locked();
++	CHECK(fake_timer_armed(onu->apply.cap_timer));
++	fake_timer_fire(onu->apply.cap_timer);
++	CHECK(!onu->apply.settling);
++	CHECK(t_pon_drops());
++	CHECK(fake.offload_blocked);
++	t_adtran_stop();
++}
++
++static void test_settle_transient_lock(void)
++{
++	static const char *const lock[] = { "c001480a01000000020001" };
++	static const char *const unlock[] = { "c002480a01000000020000" };
++
++	t_settle_again();
++	t_lab_replay(lock, 1);
++	t_settle_locked();
++	fake_timer_fire(onu->apply.quiet_timer);
++	t_settle_locked();
++	t_lab_replay(unlock, 1);
++	t_lab_replay(lab_requests, ARRAY_SIZE(lab_requests));
++	CHECK(onu->apply.settling);
++	CHECK_EQ(t_lock_drops(), 2);
++	CHECK_EQ(fake_filter_count(onu->pon.caps.ifindex), 2);
++	CHECK(fake.offload_blocked);
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK(!onu->apply.settling);
++	t_objects_kept();
++	t_open_check();
++	t_stop();
++}
++
++static void test_settle_drop_refused(void)
++{
++	static const char *const lock[] = { "c004480a01000000020001" };
++	unsigned int filters;
++
++	t_settle_again();
++	filters = fake_filter_count(onu->pon.caps.ifindex);
++	fake.fail_skip[FAKE_OP_FILTER_REPLACE] = 1;
++	fake.fail_next[FAKE_OP_FILTER_REPLACE] = -EINVAL;
++	t_lab_replay(lock, 1);
++	CHECK_EQ(fake_filter_count(onu->pon.caps.ifindex), filters + 1);
++	CHECK_EQ(t_lock_drops(), 1);
++	CHECK_EQ(fake_log_count("filter-del"), 0);
++	t_objects_kept();
++	CHECK(fake.offload_blocked);
++	CHECK(fake_timer_armed(onu->apply.retry));
++	fake_timer_fire(onu->apply.retry);
++	t_settle_locked();
++	t_stop();
++}
++
++static void test_settle_stale_lock(void)
++{
++	static const char *const lock[] = { "c005480a01000000020001" };
++
++	t_lab_open();
++	fake.n_log = 0;
++	t_olt_send(T_TCI + 7, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	t_lab_replay(lock, 1);
++	t_settle_locked();
++	t_ploam(PON_PLOAM_STATE_O1);
++	fake_timer_fire(onu->apply.quiet_timer);
++	fake_timer_fire(onu->apply.cap_timer);
++	t_settle_locked();
++	CHECK(!fake_timer_armed(onu->apply.quiet_timer));
++	CHECK(!fake_timer_armed(onu->apply.cap_timer));
++	CHECK(!fake_timer_armed(onu->apply.retry));
++	CHECK(!fake_timer_armed(onu->apply.run));
++
++	t_ploam(PON_PLOAM_STATE_O5);
++	t_olt_send(T_TCI + 8, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	CHECK(fake_timer_armed(onu->apply.run));
++	fake_timer_fire(onu->apply.run);
++	CHECK(onu->apply.settling);
++	CHECK(!onu->apply.closed);
++	CHECK_EQ(t_lock_drops(), 2);
++	CHECK_EQ(fake_filter_count(onu->pon.caps.ifindex), 2);
++	CHECK(fake.offload_blocked);
++	CHECK(!fake_timer_armed(onu->apply.cap_timer));
++	t_lab_replay(lab_requests, ARRAY_SIZE(lab_requests));
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK_EQ(t_lock_drops(), 0);
++	t_open_check();
++
++	t_ploam(PON_PLOAM_STATE_O1);
++	t_ploam(PON_PLOAM_STATE_O5);
++	t_olt_send(T_TCI + 9, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	t_lab_replay(lab_requests, T_WRITES_BEFORE_PAUSE);
++	t_ploam(PON_PLOAM_STATE_O1);
++	fake_timer_fire(onu->apply.cap_timer);
++	fake_timer_fire(onu->apply.cap_timer);
++	t_ploam(PON_PLOAM_STATE_O5);
++	CHECK(onu->apply.settling);
++	CHECK(fake_timer_armed(onu->apply.cap_timer));
++	CHECK_EQ(fake_timer_ms(onu->apply.cap_timer), APPLY_SETTLE_MAX_MS);
++	t_stop();
++}
++
+ static const char *const service_locks[] = {
+ 	"b736480a01000000020001",
+ 	"b748480a0149020180000100",
+@@ -3294,7 +3425,12 @@ int main(void)
+ 		test_settle_alarms_early();
+ 		test_settle_alarms_lock();
+ 		test_settle_alarms_missing();
++		test_settle_vendor_forgotten();
++		test_settle_alarms_lock_limit();
+ 	}
++	test_settle_transient_lock();
++	test_settle_drop_refused();
++	test_settle_stale_lock();
+ 	test_change_encryption();
+ 	test_change_lock();
+ 	test_change_lock_refused();
+-- 
+2.34.1
+

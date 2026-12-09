@@ -1,0 +1,815 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 15:18:30 +0100
+Subject: [PATCH] omcid: take the state of the OMCC from the kernel
+
+A G-PON OLT assigns the GEM port of the OMCC with Configure_Port-ID, after
+the ONU reached O5. omcid took the first PDU of the OLT as the sign for it,
+so alarms and attribute value changes waited for that PDU, and an OLT that
+takes the port away in O5 went unseen.
+
+The kernel now reports the state with omcc-ready of dev-get and with the
+events omcc-up and omcc-down. Use it in every mode when the attribute is
+there. Without it the rule stays: the first PDU on a G-PON device, else O5.
+omcc_source of the status method names the rule in use, omcc_ready of the
+device shows the state.
+
+Report the state after each resync, not only when it changed there: the
+self test of the ONU-G reads the device too, and can take the new state
+before the resync does.
+
+A PDU comes on another socket than the events, so it can be read before
+omcc-up, and the core drops a PDU while the OMCC is down. The kernel holds
+the lock of the device while it sends an event and while it delivers a PDU,
+so an event that came first already waits. Read the waiting events before
+the core gets the PDU. If the OMCC is still not ready, the PDU belongs to a
+session that ended. The core drops and counts it, because the kernel would
+refuse the answer.
+
+One of these events can be the removal of the device, which closes the
+channel, so the read loop of the channel stops when the channel is closed.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/README.md           |  26 +++-
+ omcid/apply/omcc.c        |   2 +-
+ omcid/apply/pon.c         |  29 ++++-
+ omcid/apply/pon.h         |   4 +
+ omcid/main.c              |  53 +++++++-
+ omcid/omcid.h             |  10 +-
+ omcid/status.c            |  10 ++
+ omcid/test/fake_kernel.c  |  72 +++++++++--
+ omcid/test/fake_kernel.h  |  13 +-
+ omcid/test/test_runtime.c | 262 ++++++++++++++++++++++++++++++++++++++
+ 10 files changed, 455 insertions(+), 26 deletions(-)
+
+diff --git a/omcid/README.md b/omcid/README.md
+index 2a2a606..8586d1b 100644
+--- a/omcid/README.md
++++ b/omcid/README.md
+@@ -492,7 +492,7 @@ switch for it. The mode decides these things:
+ | ME 312, FEC PM | served | served |
+ | Signal fail and signal degrade | from the BIP errors | from the FEC counters |
+ | Name of the activation state after O1 | O2, O3 | O2-3 |
+-| OMCC up | in O5, from the first PDU of the OLT | in O5 |
++| OMCC up | in O5, from the Configure_Port-ID of the OLT | in O5 |
+ 
+ A class that is not served is absent from the MIB and from the ME type
+ table of the OMCI managed entity (ME 287), and a request for it answers
+@@ -500,10 +500,24 @@ result 4, unknown managed entity. ITU-T G.984.3 Annex B makes the
+ authentication of ME 332 optional for a G-PON ONU; omcid leaves it out.
+ 
+ A G.984 OLT assigns the GEM port of the OMCC with the Configure_Port-ID
+-PLOAM message, after the ONU is in O5. The `pon` family does not report
+-that assignment. The first PDU of the OLT proves it, so omcid keeps its
+-alarms and attribute value changes queued until then. The reconciler runs
+-from O5 on in every mode.
++PLOAM message, after the ONU is in O5. omcid keeps its alarms and attribute
++value changes queued until the OMCC is ready. The reconciler runs from O5 on
++in every mode.
++
++`omcc_source` of `status` names what tells omcid that the OMCC is ready:
++
++| `omcc_source` | When | The OMCC is ready |
++|---|---|---|
++| `kernel` | `dev-get` has the attribute `omcc-ready`, any mode | while the attribute is 1; the events `omcc-up` and `omcc-down` report a change |
++| `first-pdu` | G-PON, the attribute is absent | from the first PDU of the OLT in this O5 |
++| `ploam` | XG-PON and XGS-PON, the attribute is absent | in O5 |
++
++A PDU of the OLT and the event `omcc-up` come on two sockets. When omcid
++reads a PDU while the kernel's state is not ready, it reads the events that
++wait first. The kernel sends `omcc-up` before a PDU that follows it, so the
++request then runs. If the OMCC is still not ready, the PDU is from a session
++that ended. omcid does not run it, because the kernel refuses the answer,
++and counts it in `rx_omcc_down`.
+ 
+ The encryption state of a GEM port network CTP (attribute 8) is what the
+ `pon` family reports with `encrypted` of `gem-get`. An encrypted port reads
+@@ -979,7 +993,7 @@ log shows the start and the end of each settle.
+ 
+ | Method | Arguments | Returns |
+ |---|---|---|
+-| `status` | none | PLOAM state, OMCC up and counters, uptime, MIB data sync, instance count, device capabilities, alarms, serial, frame and apply counters, `last_error` |
++| `status` | none | PLOAM state, OMCC up, `omcc_source` and counters, uptime, MIB data sync, instance count, device capabilities, alarms, serial, frame and apply counters, `last_error` |
+ | `mib` | `class` (int, optional), `instance` (int, optional) | the MIB data sync and the instances. With a class, the attribute values are included. |
+ | `alarms` | none | the instances with an alarm bitmap |
+ | `model` | none | the desired state: T-CONTs, GEMs, steering rules (`maps`), the 802.1p mappers of the kernel (`mappers`: `device`, `me`, `rules` of `pbit` and `gem`), schedulers, compiled filters, bridges with ports and multicast settings |
+diff --git a/omcid/apply/omcc.c b/omcid/apply/omcc.c
+index 3137a03..d3fafa9 100644
+--- a/omcid/apply/omcc.c
++++ b/omcid/apply/omcc.c
+@@ -318,7 +318,7 @@ static void sock_cb(void *priv, unsigned int events)
+ 	if (!(events & OB_READ))
+ 		return;
+ 
+-	while (!omcc->paused && pdu_read(omcc) >= 0)
++	while (omcc->watch && !omcc->paused && pdu_read(omcc) >= 0)
+ 		;
+ }
+ 
+diff --git a/omcid/apply/pon.c b/omcid/apply/pon.c
+index 4947a4e..c95b882 100644
+--- a/omcid/apply/pon.c
++++ b/omcid/apply/pon.c
+@@ -46,7 +46,8 @@ void omcid_nl_trace(void *arg, bool tx, uint16_t type, uint32_t seq,
+  * @dev: the device as the kernel reported it
+  *
+  * The device becomes the one served. A setting that @dev does not carry
+- * keeps its value.
++ * keeps its value, except the readiness of the OMCC, which @dev then does not
++ * report.
+  */
+ static void caps_fill(struct omcid_pon *pon, const struct pon_dev_info *dev)
+ {
+@@ -69,6 +70,8 @@ static void caps_fill(struct omcid_pon *pon, const struct pon_dev_info *dev)
+ 		caps->max_gems = dev->max_gems;
+ 	if (dev->has & PON_DEV_F_PLOAM)
+ 		caps->ploam = dev->ploam;
++	caps->omcc_reported = dev->has & PON_DEV_F_OMCC;
++	caps->omcc_ready = dev->has & PON_DEV_F_OMCC_READY;
+ 	if (dev->has & PON_DEV_F_ENABLE)
+ 		caps->enable = dev->enable;
+ 	if (dev->has & PON_DEV_F_RESPONSE_TIME) {
+@@ -199,10 +202,25 @@ static int dev_resync(struct omcid_pon *pon)
+ 	return 0;
+ }
+ 
++static void omcc_report(struct omcid_pon *pon)
++{
++	struct pon_event ev = {
++		.dev_id = pon->caps.dev_id,
++		.type = pon->caps.omcc_ready ? PON_EVENT_TYPE_OMCC_UP :
++					       PON_EVENT_TYPE_OMCC_DOWN,
++	};
++
++	if (pon->caps.omcc_reported && pon->ops->event)
++		pon->ops->event(pon, &ev);
++}
++
+ /**
+  * omcid_pon_resync - re-read everything after a lost notification
+  * @pon: the client
+  *
++ * The readiness of the OMCC is reported each time, because
++ * omcid_pon_dev_refresh() can read it before the resync does.
++ *
+  * Return: 0, or the first error.
+  */
+ static int omcid_pon_resync(struct omcid_pon *pon)
+@@ -222,6 +240,7 @@ static int omcid_pon_resync(struct omcid_pon *pon)
+ 		return err;
+ 	if (pon->ops->ploam && pon->caps.ploam != old_ploam)
+ 		pon->ops->ploam(pon, pon->caps.ploam);
++	omcc_report(pon);
+ 	if (pon->ops->alarms && pon->alarms != old_alarms)
+ 		pon->ops->alarms(pon, pon->alarms);
+ 	if (pon->ops->objects)
+@@ -294,7 +313,13 @@ static void ntf_event(struct pon *lib, const struct pon_event *ev)
+ {
+ 	struct omcid_pon *pon = lib->priv;
+ 
+-	if (mine(pon, ev->dev_id) && pon->ops->event)
++	if (!mine(pon, ev->dev_id))
++		return;
++	if (ev->type == PON_EVENT_TYPE_OMCC_UP)
++		pon->caps.omcc_ready = true;
++	if (ev->type == PON_EVENT_TYPE_OMCC_DOWN)
++		pon->caps.omcc_ready = false;
++	if (pon->ops->event)
+ 		pon->ops->event(pon, ev);
+ }
+ 
+diff --git a/omcid/apply/pon.h b/omcid/apply/pon.h
+index 6cd924c..029d1e1 100644
+--- a/omcid/apply/pon.h
++++ b/omcid/apply/pon.h
+@@ -38,6 +38,8 @@ struct omcid_pon;
+  * @serial: the serial number, valid with @serial_set
+  * @serial_set: the kernel reported @serial
+  * @response_time_set: the kernel reported @response_time
++ * @omcc_reported: the kernel reports whether the OMCC is ready
++ * @omcc_ready: the OMCC can carry a PDU, valid with @omcc_reported
+  * @present: the device exists
+  */
+ struct pon_caps {
+@@ -54,6 +56,8 @@ struct pon_caps {
+ 	uint8_t serial[PON_SERIAL_LEN];
+ 	bool serial_set;
+ 	bool response_time_set;
++	bool omcc_reported;
++	bool omcc_ready;
+ 	bool present;
+ };
+ 
+diff --git a/omcid/main.c b/omcid/main.c
+index fba2732..db8a77e 100644
+--- a/omcid/main.c
++++ b/omcid/main.c
+@@ -281,20 +281,49 @@ static void operation_state_set(struct omcid *onu, bool up)
+ 		apply_schedule(onu);
+ }
+ 
++/**
++ * omcid_omcc_source - what tells that the OMCC is ready in O5
++ * @onu: the daemon
++ *
++ * ITU-T G.984.3 clause 9.2.3.14 assigns the GEM port of the OMCC after O5,
++ * so on a G-PON device O5 is not enough.
++ *
++ * Return: the report of the kernel when it gives one, else the first PDU of
++ * the OLT on a G-PON device, else O5.
++ */
++enum omcc_source omcid_omcc_source(const struct omcid *onu)
++{
++	if (onu->pon.caps.omcc_reported)
++		return OMCC_SOURCE_KERNEL;
++	if (onu->pon.caps.mode == PON_MODE_GPON)
++		return OMCC_SOURCE_PDU;
++	return OMCC_SOURCE_PLOAM;
++}
++
++static bool omcc_ready(const struct omcid *onu)
++{
++	switch (omcid_omcc_source(onu)) {
++	case OMCC_SOURCE_KERNEL:
++		return onu->pon.caps.omcc_ready;
++	case OMCC_SOURCE_PDU:
++		return onu->olt_heard;
++	default:
++		return true;
++	}
++}
++
+ /**
+  * omcc_state_update - set the OMCC from the PLOAM state and the channel
+  * @onu: the daemon
+  *
+- * The OMCC is up in O5 while the daemon owns the OMCI channel. A G-PON
+- * device also needs a PDU of the OLT in this O5.
++ * The OMCC is up in O5 while the daemon owns the OMCI channel and the OMCC
++ * is ready, see omcid_omcc_source().
+  */
+ static void omcc_state_update(struct omcid *onu)
+ {
+ 	operation_state_set(onu, onu->omcc_open &&
+ 			    onu->pon.caps.ploam == PON_PLOAM_STATE_O5);
+-	omcc_state_set(onu, onu->operational &&
+-		       (onu->olt_heard ||
+-			onu->pon.caps.mode != PON_MODE_GPON));
++	omcc_state_set(onu, onu->operational && omcc_ready(onu));
+ }
+ 
+ /**
+@@ -305,12 +334,18 @@ static void omcc_state_update(struct omcid *onu)
+  *
+  * The request goes into the frame ring and counts as activity of the
+  * OLT before the core runs it.
++ *
++ * The notifications of the pon family come on another socket. The kernel
++ * sends them before a PDU that follows them, so those that wait are read
++ * first when the OMCC is not ready yet. This can close @omcc.
+  */
+ static void omcc_rx(struct omcc *omcc, const uint8_t *pdu, size_t len)
+ {
+ 	struct omcid *onu = omcc->priv;
+ 
+ 	omcid_frame_record(onu, pdu, len, false);
++	if (onu->pon.caps.omcc_reported && !onu->omcc_up)
++		omcid_pon_events_read(&onu->pon, false);
+ 	apply_activity(onu, false);
+ 	onu->olt_heard = onu->operational;
+ 	omcc_state_update(onu);
+@@ -419,7 +454,8 @@ static void reboot_request(struct omcid *onu, const struct pon_event *ev)
+  * A Reboot_ONU PLOAM of depth 0 asks for the MIB reset of ITU-T G.988
+  * clause 9.1.3 (ITU-T G.9807.1 Table C.11.23A). The kernel reports it as
+  * PON_EVENT_TYPE_MIB_RESET_REQ; it runs as the OMCI message does. Depths 1
+- * to 3 go to the platform through reboot_request().
++ * to 3 go to the platform through reboot_request(). The OMCC follows its
++ * readiness (omcc_state_update()).
+  */
+ static void pon_event(struct omcid_pon *pon, const struct pon_event *ev)
+ {
+@@ -441,6 +477,11 @@ static void pon_event(struct omcid_pon *pon, const struct pon_event *ev)
+ 	case PON_EVENT_TYPE_TCONT_DEALLOC:
+ 		LOG_I("alloc-id %u deallocated", ev->alloc_id);
+ 		break;
++	case PON_EVENT_TYPE_OMCC_UP:
++	case PON_EVENT_TYPE_OMCC_DOWN:
++		LOG_I("pon event %s", pon_event_type_name(ev->type));
++		omcc_state_update(onu);
++		break;
+ 	default:
+ 		LOG_I("pon event %u", ev->type);
+ 	}
+diff --git a/omcid/omcid.h b/omcid/omcid.h
+index e996312..72ee6f6 100644
+--- a/omcid/omcid.h
++++ b/omcid/omcid.h
+@@ -33,6 +33,12 @@
+ #define OMCID_SESSION_ENDS_MAX	3
+ #define OMCID_SESSION_WINDOW_MS	3600000
+ 
++enum omcc_source {
++	OMCC_SOURCE_KERNEL,
++	OMCC_SOURCE_PDU,
++	OMCC_SOURCE_PLOAM,
++};
++
+ /**
+  * struct omcid_frame - a PDU in the ring the frames method reads
+  * @when: the time of the PDU, in milliseconds of omcid_now()
+@@ -110,7 +116,8 @@ struct omcid_fec {
+  * @ploam_changes: the number of changes of the PLOAM state
+  * @operational: O5 with the OMCI channel owned
+  * @olt_heard: the OLT sent a PDU since the ONU became operational
+- * @omcc_up: the OMCC is up: @operational, on a G-PON device also @olt_heard
++ * @omcc_up: the OMCC is up: @operational, and ready as omcid_omcc_source()
++ *	     tells
+  * @omcc_open: the daemon owns the OMCI channel
+  * @reboot_pending: a reboot waits for the queues to drain
+  * @mib_reset_seen: the OLT reset the MIB since the start
+@@ -171,6 +178,7 @@ int omcid_start(struct omcid *onu, const char *package, unsigned int flags,
+ 		int level);
+ void omcid_stop(struct omcid *onu);
+ uint64_t omcid_now(void);
++enum omcc_source omcid_omcc_source(const struct omcid *onu);
+ void omcid_status_init(struct omcid *onu);
+ void omcid_status_event(struct omcid *onu, const char *name);
+ void omcid_hooks_register(struct omcid *onu);
+diff --git a/omcid/status.c b/omcid/status.c
+index c78e76c..870c32b 100644
+--- a/omcid/status.c
++++ b/omcid/status.c
+@@ -15,6 +15,12 @@ static const char * const gem_state_names[] = {
+ 	"live", "no-tcont", "unsupported-key-ring", "unsupported-tcont"
+ };
+ 
++static const char * const omcc_source_names[] = {
++	[OMCC_SOURCE_KERNEL] = "kernel",
++	[OMCC_SOURCE_PDU] = "first-pdu",
++	[OMCC_SOURCE_PLOAM] = "ploam",
++};
++
+ static const char * const ber_source_names[] = {
+ 	[BER_SOURCE_NONE] = "none",
+ 	[BER_SOURCE_FEC] = "fec",
+@@ -755,6 +761,8 @@ static int status_cb(void *priv, const struct ob_req *req, struct ob_msg *reply)
+ 	ob_msg_string(msg, "ploam",
+ 		      pon_ploam_state_name_mode(caps->ploam, caps->mode));
+ 	ob_msg_u8(msg, "omcc_up", onu->omcc_up);
++	ob_msg_string(msg, "omcc_source",
++		      omcc_source_names[omcid_omcc_source(onu)]);
+ 	ob_msg_u32(msg, "omcc_ups", onu->omcc_ups);
+ 	ob_msg_u32(msg, "omcc_downs", onu->omcc_downs);
+ 	ob_msg_u32(msg, "ploam_changes", onu->ploam_changes);
+@@ -777,6 +785,8 @@ static int status_cb(void *priv, const struct ob_req *req, struct ob_msg *reply)
+ 	ob_msg_u32(msg, "max_gems", caps->max_gems);
+ 	ob_msg_u32(msg, "enable", caps->enable);
+ 	ob_msg_u32(msg, "alarms", onu->pon.alarms);
++	if (caps->omcc_reported)
++		ob_msg_u8(msg, "omcc_ready", caps->omcc_ready);
+ 	if (caps->response_time_set)
+ 		ob_msg_u32(msg, "response_time_ns", caps->response_time);
+ 	if (caps->serial_set) {
+diff --git a/omcid/test/fake_kernel.c b/omcid/test/fake_kernel.c
+index c5fa234..75d6e25 100644
+--- a/omcid/test/fake_kernel.c
++++ b/omcid/test/fake_kernel.c
+@@ -213,6 +213,18 @@ static bool regid_changed(const struct pon_dev_config *cfg)
+ 	return memcmp(want, held, sizeof(want)) != 0;
+ }
+ 
++static void link_stop_notify(void)
++{
++	unsigned int i;
++
++	for (i = 0; i < fake.n_stop_ploam; i++) {
++		fake_ntf_add(PON_CMD_PLOAM_NTF, fake.stop_ploam[i]);
++		if (fake.devs[0].has & PON_DEV_F_OMCC_READY)
++			fake_ntf_add(PON_CMD_EVENT_NTF,
++				     PON_EVENT_TYPE_OMCC_DOWN);
++	}
++}
++
+ /**
+  * pon_dev_set - take a dev-set as the kernel does
+  * @pon: the client
+@@ -265,7 +277,7 @@ int pon_dev_set(struct pon *pon, const struct pon_dev_config *cfg)
+ 		fake.regid_len = cfg->registration_id_len;
+ 	}
+ 	if ((cfg->has & PON_DEV_F_ENABLE) && fake.link_enabled && !cfg->enable)
+-		fake.stop_pending = true;
++		link_stop_notify();
+ 	if (cfg->has & PON_DEV_F_ENABLE)
+ 		fake.link_enabled = cfg->enable;
+ 	return 0;
+@@ -1595,26 +1607,70 @@ int pon_event_fd(const struct pon *pon)
+ 	return -1;
+ }
+ 
++/**
++ * fake_ntf_add - change the state of the first device and notify it
++ * @cmd: PON_CMD_PLOAM_NTF, PON_CMD_EVENT_NTF or PON_CMD_DEV_DEL_NTF
++ * @value: the activation state or the event type, unused for the removal
++ *
++ * The notification waits for pon_event_process().
++ */
++void fake_ntf_add(uint8_t cmd, uint32_t value)
++{
++	struct pon_dev_info *dev = &fake.devs[0];
++
++	if (fake.n_ntfs >= FAKE_NTFS)
++		return;
++	fake.ntfs[fake.n_ntfs++] = (struct fake_ntf){ cmd, value };
++	if (cmd == PON_CMD_DEV_DEL_NTF)
++		fake.n_devs = 0;
++	else if (cmd == PON_CMD_PLOAM_NTF)
++		dev->ploam = value;
++	else if (value == PON_EVENT_TYPE_OMCC_UP)
++		dev->has |= PON_DEV_F_OMCC_READY;
++	else if (value == PON_EVENT_TYPE_OMCC_DOWN)
++		dev->has &= ~PON_DEV_F_OMCC_READY;
++}
++
++static void ntf_deliver(struct pon *pon, const struct fake_ntf *ntf)
++{
++	struct pon_dev_info dev = {
++		.dev_id = fake.devs[0].dev_id,
++		.has = PON_DEV_F_PLOAM,
++		.ploam = ntf->value,
++	};
++	struct pon_event ev = {
++		.dev_id = fake.devs[0].dev_id,
++		.type = ntf->value,
++	};
++
++	if (ntf->cmd == PON_CMD_DEV_DEL_NTF)
++		pon->ops->dev(pon, ntf->cmd, &dev);
++	else if (ntf->cmd == PON_CMD_PLOAM_NTF)
++		pon->ops->ploam(pon, &dev);
++	else
++		pon->ops->event(pon, &ev);
++}
++
+ /**
+  * pon_event_process - read the notifications, or fail as an overrun does
+  * @pon: the client
+  *
+- * Reports the activation states of a link that stopped.
++ * An overrun loses the notifications that wait.
+  *
+  * Return: 0, or fake.event_err once.
+  */
+ int pon_event_process(struct pon *pon)
+ {
+-	struct pon_dev_info dev = fake.devs[0];
++	struct fake_ntf ntfs[FAKE_NTFS];
++	unsigned int count = fake.event_err ? 0 : fake.n_ntfs;
+ 	int err = fake.event_err;
+ 	unsigned int i;
+ 
++	memcpy(ntfs, fake.ntfs, sizeof(ntfs));
+ 	fake.event_err = 0;
+-	for (i = 0; fake.stop_pending && i < fake.n_stop_ploam; i++) {
+-		dev.ploam = fake.stop_ploam[i];
+-		pon->ops->ploam(pon, &dev);
+-	}
+-	fake.stop_pending = false;
++	fake.n_ntfs = 0;
++	for (i = 0; i < count; i++)
++		ntf_deliver(pon, &ntfs[i]);
+ 	return err;
+ }
+ 
+diff --git a/omcid/test/fake_kernel.h b/omcid/test/fake_kernel.h
+index c9d467a..da7b0d0 100644
+--- a/omcid/test/fake_kernel.h
++++ b/omcid/test/fake_kernel.h
+@@ -20,6 +20,7 @@
+ #define FAKE_LOG_LEN		48
+ #define FAKE_DEVS		4
+ #define FAKE_OMCI_RX		8
++#define FAKE_NTFS		8
+ #define FAKE_QDISCS		64
+ #define FAKE_TC_STRIDE		(PON_TC_GROUP_COUNTERS + 1)
+ #define FAKE_TC_KEY(group, attr)	((group) * FAKE_TC_STRIDE + (attr))
+@@ -70,6 +71,11 @@ struct fake_omci_pdu {
+ 	size_t len;
+ };
+ 
++struct fake_ntf {
++	uint8_t cmd;
++	uint32_t value;
++};
++
+ /**
+  * struct fake_tc - the tc state of one network device
+  * @ifindex: the device, 0 for a free entry
+@@ -137,7 +143,8 @@ struct fake_gem {
+  * @mode: the mode the last dev-set with one carried
+  * @stop_ploam: the activation states a link reports when it stops
+  * @n_stop_ploam: the number of entries of @stop_ploam
+- * @stop_pending: @stop_ploam waits for pon_event_process()
++ * @n_ntfs: the number of entries in @ntfs
++ * @ntfs: the notifications that wait for pon_event_process()
+  * @n_dev_set: how many dev-set requests the fake took
+  * @dev_set: the last dev-set request the fake took
+  * @n_fec_get: how many times the FEC counters were read
+@@ -206,7 +213,8 @@ struct fake_kernel {
+ 	uint32_t mode;
+ 	uint32_t stop_ploam[FAKE_STOP_PLOAM];
+ 	unsigned int n_stop_ploam;
+-	bool stop_pending;
++	unsigned int n_ntfs;
++	struct fake_ntf ntfs[FAKE_NTFS];
+ 	unsigned int n_dev_set;
+ 	struct pon_dev_config dev_set;
+ 	unsigned int n_fec_get;
+@@ -245,6 +253,7 @@ extern struct fake_kernel fake;
+ 
+ void fake_reset(void);
+ struct pon_dev_info *fake_dev_add(uint32_t dev_id, uint32_t ploam);
++void fake_ntf_add(uint8_t cmd, uint32_t value);
+ void fake_omci_rx_add(const uint8_t *pdu, size_t len);
+ void fake_tc_stat_set(unsigned int key, uint64_t value);
+ void fake_tc_stat_drop(unsigned int key);
+diff --git a/omcid/test/test_runtime.c b/omcid/test/test_runtime.c
+index 7e25462..ee1b2f6 100644
+--- a/omcid/test/test_runtime.c
++++ b/omcid/test/test_runtime.c
+@@ -1331,6 +1331,261 @@ static void test_alarms_tca(void)
+ 	t_stop();
+ }
+ 
++static void t_status_text(const char *name, const char *text)
++{
++	const struct fake_field *field;
++	struct ob_msg reply;
++
++	CHECK_EQ(fake_method_call("status", NULL, &reply), 0);
++	field = fake_msg_find(&reply, name);
++	CHECK(field && !strcmp(field->text, text));
++}
++
++static void t_status_value(const char *name, uint64_t value)
++{
++	const struct fake_field *field;
++	struct ob_msg reply;
++
++	CHECK_EQ(fake_method_call("status", NULL, &reply), 0);
++	field = fake_msg_find(&reply, name);
++	CHECK(field && field->value == value);
++}
++
++static void t_omcc_start(uint32_t mode, uint32_t ploam, uint32_t has)
++{
++	struct pon_dev_info *dev;
++
++	fake_reset();
++	fake_backend_reset();
++	memset(onu, 0, sizeof(*onu));
++	t_config();
++	dev = t_dev(T_DEV_ID, ploam);
++	dev->mode = mode;
++	dev->has |= has;
++	CHECK_EQ(omcid_start(onu, "omci", 0, -1), 0);
++	fake_timer_fire(onu->apply.run);
++}
++
++static void t_ntf(uint8_t cmd, uint32_t value)
++{
++	fake_ntf_add(cmd, value);
++	fake_fd_fire(onu->pon.evt, OB_READ);
++}
++
++static void test_omcc_source(void)
++{
++	const struct fake_field *field;
++	struct ob_msg reply;
++
++	t_omcc_start(PON_MODE_GPON, PON_PLOAM_STATE_O5, 0);
++	t_status_text("omcc_source", "first-pdu");
++	CHECK_EQ(fake_method_call("status", NULL, &reply), 0);
++	field = fake_msg_find(&reply, "omcc_ready");
++	CHECK(!field);
++	t_stop();
++
++	t_omcc_start(PON_MODE_XGS_PON, PON_PLOAM_STATE_O5, 0);
++	t_status_text("omcc_source", "ploam");
++	CHECK(onu->omcc_up);
++	t_stop();
++
++	t_omcc_start(PON_MODE_XGS_PON, PON_PLOAM_STATE_O1, PON_DEV_F_OMCC);
++	t_status_text("omcc_source", "kernel");
++	t_ntf(PON_CMD_PLOAM_NTF, PON_PLOAM_STATE_O5);
++	CHECK(!onu->omcc_up);
++	t_ntf(PON_CMD_EVENT_NTF, PON_EVENT_TYPE_OMCC_UP);
++	CHECK(onu->omcc_up);
++	t_stop();
++
++	t_omcc_start(PON_MODE_GPON, PON_PLOAM_STATE_O5, PON_DEV_F_OMCC);
++	t_status_text("omcc_source", "kernel");
++	t_status_value("omcc_ready", 0);
++	CHECK(onu->operational);
++	CHECK(!onu->omcc_up);
++	t_stop();
++
++	t_omcc_start(PON_MODE_GPON, PON_PLOAM_STATE_O5,
++		     PON_DEV_F_OMCC | PON_DEV_F_OMCC_READY);
++	t_status_value("omcc_ready", 1);
++	CHECK(onu->omcc_up);
++	CHECK_EQ(onu->omcc_ups, 1);
++	t_stop();
++}
++
++static void test_omcc_kernel(void)
++{
++	struct mib_inst *ani;
++	unsigned int sent;
++
++	t_omcc_start(PON_MODE_GPON, PON_PLOAM_STATE_O1, PON_DEV_F_OMCC);
++	t_ntf(PON_CMD_PLOAM_NTF, PON_PLOAM_STATE_O5);
++	CHECK(onu->operational);
++	CHECK(!onu->omcc_up);
++	CHECK(fake_timer_armed(onu->apply.run));
++	ani = mib_inst_find(&onu->omci.mib, ME_CLASS_ANI_G, SEED_ANI_G);
++	omci_alarm_set(&onu->omci, ani, 0, true);
++	fake_timer_fire(onu->poll);
++	CHECK_EQ(fake.omci_sent, 0);
++	CHECK(onu->omci.notify_count > 0);
++
++	t_ntf(PON_CMD_EVENT_NTF, PON_EVENT_TYPE_OMCC_UP);
++	CHECK(onu->omcc_up);
++	CHECK(fake_log_has("pon event omcc-up"));
++	CHECK(fake.omci_sent > 0);
++	CHECK_EQ(onu->omci.notify_count, 0);
++	t_ntf(PON_CMD_EVENT_NTF, PON_EVENT_TYPE_OMCC_UP);
++	CHECK_EQ(onu->omcc_ups, 1);
++	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	CHECK(onu->olt_heard);
++
++	t_ntf(PON_CMD_EVENT_NTF, PON_EVENT_TYPE_OMCC_DOWN);
++	CHECK(onu->operational);
++	CHECK(!onu->omcc_up);
++	CHECK_EQ(onu->omcc_downs, 1);
++	t_status_value("omcc_ready", 0);
++	sent = fake.omci_sent;
++	t_olt_send(T_TCI + 1, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	CHECK(!onu->omcc_up);
++	CHECK_EQ(fake.omci_sent, sent);
++	CHECK_EQ(onu->omci.stats.rx_omcc_down, 1);
++
++	t_ntf(PON_CMD_EVENT_NTF, PON_EVENT_TYPE_OMCC_UP);
++	CHECK(onu->omcc_up);
++	t_ntf(PON_CMD_PLOAM_NTF, PON_PLOAM_STATE_O6);
++	CHECK(!onu->omcc_up);
++	t_ntf(PON_CMD_EVENT_NTF, PON_EVENT_TYPE_OMCC_DOWN);
++	CHECK_EQ(onu->omcc_downs, 2);
++	t_ntf(PON_CMD_PLOAM_NTF, PON_PLOAM_STATE_O5);
++	CHECK(onu->operational);
++	CHECK(!onu->omcc_up);
++	t_stop();
++}
++
++static void test_omcc_kernel_order(void)
++{
++	t_omcc_start(PON_MODE_GPON, PON_PLOAM_STATE_O1, PON_DEV_F_OMCC);
++	t_ntf(PON_CMD_EVENT_NTF, PON_EVENT_TYPE_OMCC_UP);
++	CHECK(!onu->omcc_up);
++	t_ntf(PON_CMD_PLOAM_NTF, PON_PLOAM_STATE_O5);
++	CHECK(onu->omcc_up);
++	CHECK_EQ(onu->omcc_ups, 1);
++	t_ntf(PON_CMD_EVENT_NTF, PON_EVENT_TYPE_OMCC_DOWN);
++	CHECK(!onu->omcc_up);
++	CHECK(onu->operational);
++	t_ntf(PON_CMD_PLOAM_NTF, PON_PLOAM_STATE_O6);
++	CHECK(!onu->operational);
++	CHECK_EQ(onu->omcc_downs, 1);
++	t_stop();
++}
++
++static void test_omcc_request_first(void)
++{
++	uint8_t pdu[OMCI_BASELINE_LEN];
++
++	t_omcc_start(PON_MODE_GPON, PON_PLOAM_STATE_O1, PON_DEV_F_OMCC);
++	fake_ntf_add(PON_CMD_PLOAM_NTF, PON_PLOAM_STATE_O5);
++	fake_ntf_add(PON_CMD_EVENT_NTF, PON_EVENT_TYPE_OMCC_UP);
++	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	CHECK(onu->omcc_up);
++	CHECK_EQ(onu->omcc_ups, 1);
++	CHECK_EQ(onu->omci.stats.mib_resets, 1);
++	CHECK_EQ(onu->omci.stats.rx_omcc_down, 0);
++	CHECK(fake.omci_sent > 0);
++	t_stop();
++
++	t_omcc_start(PON_MODE_GPON, PON_PLOAM_STATE_O1, PON_DEV_F_OMCC);
++	fake_ntf_add(PON_CMD_PLOAM_NTF, PON_PLOAM_STATE_O5);
++	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	CHECK(onu->operational);
++	CHECK(!onu->omcc_up);
++	CHECK_EQ(onu->omci.stats.mib_resets, 0);
++	CHECK_EQ(onu->omci.stats.rx_omcc_down, 1);
++	CHECK_EQ(fake.omci_sent, 0);
++	t_stop();
++
++	t_omcc_start(PON_MODE_GPON, PON_PLOAM_STATE_O5, PON_DEV_F_OMCC);
++	fake_ntf_add(PON_CMD_DEV_DEL_NTF, 0);
++	fake_omci_rx_add(pdu, t_request(pdu, T_TCI, OMCI_MT_MIB_RESET,
++					T_CLASS_ONU_DATA, 0));
++	t_olt_send(T_TCI + 1, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	CHECK(!onu->omcc_open);
++	CHECK_EQ(fake.n_omci_rx, 1);
++	CHECK_EQ(onu->omci.stats.rx_omcc_down, 1);
++	t_stop();
++}
++
++static void test_omcc_resync(void)
++{
++	t_omcc_start(PON_MODE_GPON, PON_PLOAM_STATE_O5, PON_DEV_F_OMCC);
++	fake_ntf_add(PON_CMD_EVENT_NTF, PON_EVENT_TYPE_OMCC_UP);
++	t_overrun();
++	CHECK_EQ(onu->pon.resyncs, 1);
++	CHECK(onu->omcc_up);
++	fake_ntf_add(PON_CMD_EVENT_NTF, PON_EVENT_TYPE_OMCC_DOWN);
++	t_overrun();
++	CHECK(!onu->omcc_up);
++	CHECK(onu->operational);
++
++	fake_ntf_add(PON_CMD_EVENT_NTF, PON_EVENT_TYPE_OMCC_UP);
++	CHECK_EQ(omcid_pon_dev_refresh(&onu->pon), 0);
++	CHECK(!onu->omcc_up);
++	t_overrun();
++	CHECK(onu->omcc_up);
++	CHECK_EQ(onu->omcc_ups, 2);
++	t_overrun();
++	CHECK_EQ(onu->omcc_ups, 2);
++	CHECK_EQ(onu->omcc_downs, 1);
++	t_stop();
++}
++
++static void test_omcc_session_renew(void)
++{
++	unlink(OMCID_SESSION_RECORD);
++	t_session_start(PON_PLOAM_STATE_O5, 1);
++	fake.devs[0].has |= PON_DEV_F_OMCC | PON_DEV_F_OMCC_READY;
++	CHECK_EQ(omcid_start(onu, "omci", 0, -1), 0);
++	CHECK_EQ(onu->session_ends, 1);
++	CHECK(!onu->pon.caps.omcc_ready);
++	CHECK(!onu->omcc_up);
++	CHECK_EQ(onu->omcc_ups, 0);
++	t_ntf(PON_CMD_PLOAM_NTF, PON_PLOAM_STATE_O5);
++	CHECK(!onu->omcc_up);
++	t_ntf(PON_CMD_EVENT_NTF, PON_EVENT_TYPE_OMCC_UP);
++	CHECK(onu->omcc_up);
++	CHECK_EQ(onu->omcc_ups, 1);
++	t_stop();
++
++	t_record_write(OMCID_SESSION_ENDS_MAX, 0);
++	t_session_start(PON_PLOAM_STATE_O5, 1);
++	fake.devs[0].has |= PON_DEV_F_OMCC | PON_DEV_F_OMCC_READY;
++	CHECK_EQ(omcid_start(onu, "omci", 0, -1), 0);
++	CHECK(onu->session_kept);
++	CHECK(onu->omcc_up);
++	t_stop();
++}
++
++static void test_omcc_change_waits(void)
++{
++	uint64_t commits;
++
++	t_omcc_start(PON_MODE_GPON, PON_PLOAM_STATE_O5,
++		     PON_DEV_F_OMCC | PON_DEV_F_OMCC_READY);
++	commits = onu->apply.stats.commits;
++	t_olt_send(T_TCI, OMCI_MT_CREATE, ME_CLASS_GEM_CTP, T_EXTRA_ME);
++	CHECK(onu->apply.provisioning);
++	t_ntf(PON_CMD_EVENT_NTF, PON_EVENT_TYPE_OMCC_DOWN);
++	t_ntf(PON_CMD_EVENT_NTF, PON_EVENT_TYPE_OMCC_UP);
++	CHECK(onu->omcc_up);
++	CHECK(onu->apply.provisioning);
++	CHECK(!onu->apply.settling);
++	CHECK(!fake_timer_armed(onu->apply.run));
++	CHECK_EQ(onu->apply.stats.commits, commits);
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK(!onu->apply.provisioning);
++	CHECK_EQ(onu->apply.stats.commits, commits + 1);
++	t_stop();
++}
++
+ /**
+  * main - run the cases
+  *
+@@ -1362,6 +1617,13 @@ int main(void)
+ 	test_scheds_software_status();
+ 	test_gem_encrypted();
+ 	test_omcc_gpon();
++	test_omcc_source();
++	test_omcc_kernel();
++	test_omcc_kernel_order();
++	test_omcc_request_first();
++	test_omcc_resync();
++	test_omcc_session_renew();
++	test_omcc_change_waits();
+ 	test_omcc_reopen();
+ 	test_resync_devices();
+ 	test_reboot_fails();

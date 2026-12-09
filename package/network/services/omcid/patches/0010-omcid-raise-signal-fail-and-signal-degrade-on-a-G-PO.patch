@@ -1,0 +1,699 @@
+From 35a75eec24eac5a35a4f999698409da4276fc5e4 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 14:11:49 +0100
+Subject: [PATCH] omcid: raise signal fail and signal degrade on a G-PON
+
+The ANI-G of a G-PON ONU raised neither alarm, because the pon family had no
+counter of BIP errors. The kernel now reports the downstream frames and
+their BIP errors in the group gtc of tc-stats-get.
+
+Read that group with each sample and compare the errors with the thresholds
+as for XG-PON and XGS-PON. The interval, the hysteresis and the alarms stay
+one implementation; only the source of the counters depends on the mode.
+
+A BIP-8 shows 4 errors in a frame on average at most. The linear limit for
+10^-5 is too high for it, and the limits for 10^-3 and 10^-4 cannot be
+reached. So the threshold 5 takes 2.162 errors for each frame, and 3 and 4
+take 3.9. The values are calculated for independent bit errors.
+
+A driver without the group raises neither alarm, as before. This needs a
+libpon that decodes the group.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/README.md             |  60 ++++++++++--
+ omcid/ber.c                 | 131 ++++++++++++++++++-------
+ omcid/ber.h                 |  11 ++-
+ omcid/pm_source.c           |  25 +++--
+ omcid/test/test_ber.c       | 184 ++++++++++++++++++++++++++++++++++++
+ omcid/test/test_pm_source.c |   2 +
+ 6 files changed, 363 insertions(+), 50 deletions(-)
+
+diff --git a/omcid/README.md b/omcid/README.md
+index 6ec6ad7..1cf098c 100644
+--- a/omcid/README.md
++++ b/omcid/README.md
+@@ -274,8 +274,9 @@ execution mask. The MIB upload carries the last level that was read.
+ ## Signal fail and signal degrade
+ 
+ The ANI-G has two alarms on the bit error ratio of the downstream
+-(ITU-T G.988 clause 9.2.1). The kernel has the FEC counters and omcid has
+-the thresholds, so omcid compares them.
++(ITU-T G.988 clause 9.2.1). The kernel has the error counters and omcid has
++the thresholds, so omcid compares them. The counters are those of the FEC in
++XG-PON and XGS-PON, and the BIP errors in G-PON (see below).
+ 
+ | Alarm | Threshold attribute | Default | Valid values |
+ |---|---|---|---|
+@@ -332,6 +333,55 @@ With the default thresholds, SD is raised from 100 errors in an interval
+ and cleared at 9 or fewer. SF is raised from 995 175 errors and cleared
+ at 99 517 or fewer.
+ 
++### G-PON
++
++ITU-T G.984.3 clause 11.1.3 counts the BIP violations, and clears an alarm
++one decade below the ratio that raises it. omcid reads the group `gtc` of
++`tc-stats-get` with each sample:
++
++```
++errors = bip-errors
++bits   = 311040 * rx-frames
++```
++
++A downstream frame has 38880 bytes (clause 8.1). 10^10 bits are 32151
++frames, about 4 s. The rules for an interval are those above.
++
++One bit of the BIP-8 covers 38880 bits of a frame, and shows only whether
++the number of errors in them is odd. So a frame shows 4 BIP errors on
++average at most, and `errors / bits` reads too low from 10^-5 on. omcid
++corrects the limits there:
++
++| Threshold n | Raised from | Cleared below |
++|---|---|---|
++| 3, 4 | 3.9 errors for each frame | 2.162 errors for each frame |
++| 5 | 2.162 errors for each frame | the ratio 10^-6 |
++| 6 to 10 | the ratio 10^-n | the ratio 10^-(n+1) |
++
++**These limits are calculated for independent bit errors. Nobody measured
++them.** The mean for a bit error ratio b is 4 * (1 - exp(-77760 * b)) errors
++for each frame. The BIP cannot tell 10^-3 from 10^-4, so the thresholds 3 and
++4 act the same: 3.9 errors stand for a ratio of about 4.7 * 10^-5.
++
++The limits also assume that `bip-errors` of the driver counts the bits of the
++BIP-8 that differ, 0 to 8 for each frame. A driver that counts errored
++frames, 0 or 1 for each frame, never reaches the limits of the thresholds 3
++to 5, so SF with its default threshold is never raised. SD with its default
++threshold still works, because at 10^-9 the two counts are the same. The
++EN751221 driver takes the count from the PHY register 0x24c. That it counts
++bits is an inference, not a measurement: the vendor sends this register as
++the BIP error count of the REI message.
++
++An interval of 10 s holds 80 000 frames. With the default thresholds, SD is
++raised from 25 errors and cleared at 2 or fewer. SF is raised from 172 960
++errors and cleared at 24 883 or fewer.
++
++With the downstream FEC on, the BIP covers the corrected data without the
++parity (clause 8.1.3.4). The ratio then reads 6.3 % too low, which omcid
++ignores.
++
++If the driver has no group `gtc`, the ONU raises neither alarm.
++
+ ## Optical alarms
+ 
+ The ANI-G has alarms on the optical levels (ITU-T G.988 clause 9.2.1).
+@@ -425,7 +475,7 @@ switch for it. The mode decides these things:
+ | ME 344, 345, 346, PM of the XG-PON TC layer | not served | served |
+ | ME 453, enhanced FEC PM | not served | served |
+ | ME 312, FEC PM | served | served |
+-| Signal fail and signal degrade | no alarm | from the FEC counters |
++| Signal fail and signal degrade | from the BIP errors | from the FEC counters |
+ | Name of the activation state after O1 | O2, O3 | O2-3 |
+ | OMCC up | in O5, from the first PDU of the OLT | in O5 |
+ 
+@@ -451,10 +501,6 @@ ITU-T G.988 clause 9.2.3 defines the key ring in G.987 systems only. The
+ MIB of a G-PON ONU keeps the value an OLT writes. The GEM port of the
+ kernel gets key ring 0, so a new value does not replace the GEM port.
+ 
+-The `pon` family has no counter of BIP errors, the source of signal fail
+-and signal degrade in ITU-T G.984.3 clause 11.1.2, so a G-PON ONU raises
+-neither alarm.
+-
+ The OMCI channel of the kernel carries a PDU without its trailer in both
+ directions and in every mode: a baseline PDU is 44 bytes. The MAC driver
+ adds and checks the CRC-32 of G.984 or the MIC of G.9807.1.
+diff --git a/omcid/ber.c b/omcid/ber.c
+index b8853b2..0cbd2fc 100644
+--- a/omcid/ber.c
++++ b/omcid/ber.c
+@@ -11,17 +11,23 @@
+ #define FEC_PARITY_BYTES		32
+ #define FEC_CODEWORD_BITS		(FEC_CODEWORD_BYTES * 8)
+ #define FEC_UNCORRECTABLE_ERRORS	(FEC_PARITY_BYTES / 2 + 1)
++#define GTC_FRAME_BITS			(38880 * 8)
++#define BIP_THRESHOLD_MIN		4
++#define BIP_THRESHOLD_CURVED		5
++#define BIP_FRAMES_SCALE		1000
+ #define BER_CLEAR_DECADES		1
+ #define BER_BITS_MIN_EXPONENT		ANI_G_SD_MAX
+ 
+ /**
+  * struct ber_interval - the bit errors of one interval
+- * @errors: the bit errors, as the FEC counters estimate them
++ * @errors: the bit errors, as the FEC or the BIP counters estimate them
+  * @bits: the bits received
++ * @bip_frames: the frames that @errors counts BIP errors of, 0 for the FEC
+  */
+ struct ber_interval {
+ 	uint64_t errors;
+ 	uint64_t bits;
++	uint64_t bip_frames;
+ };
+ 
+ /**
+@@ -47,6 +53,11 @@ static const struct ber_alarm ber_alarms[] = {
+ 	  ANI_G_SD_MIN, ANI_G_SD_MAX },
+ };
+ 
++static const uint64_t bip_errors_min[] = {
++	[BIP_THRESHOLD_MIN] = 3900,
++	[BIP_THRESHOLD_CURVED] = 2162,
++};
++
+ /**
+  * omcid_decade - a power of ten
+  * @exponent: the exponent, 19 at most
+@@ -67,61 +78,72 @@ uint64_t omcid_decade(unsigned int exponent)
+  * @iv: the interval
+  * @exponent: n
+  *
+- * Return: true when the errors reach the bits divided by 10^n, rounded up.
++ * A BIP-8 has a mean of 4 errors in a frame at most, so the BIP errors do not
++ * follow the ratio at 10^-5 and above. There bip_errors_min[] has the errors
++ * for each BIP_FRAMES_SCALE frames.
++ *
++ * Return: true when the errors reach the bits divided by 10^n, rounded up, or
++ * the BIP errors that stand for 10^-n.
+  */
+ static bool ratio_reached(const struct ber_interval *iv,
+ 			  unsigned int exponent)
+ {
+ 	uint64_t bits_per_error = omcid_decade(exponent);
+ 
++	if (iv->bip_frames && exponent <= BIP_THRESHOLD_CURVED)
++		return iv->errors * BIP_FRAMES_SCALE >=
++		       iv->bip_frames * bip_errors_min[exponent];
+ 	return iv->errors >= (iv->bits + bits_per_error - 1) / bits_per_error;
+ }
+ 
+ /**
+- * counters_went_back - whether a FEC counter is lower than before
++ * counters_went_back - whether a counter is lower than before
+  * @last: the counters of the call before
+  * @now: the counters read now
+  *
+  * Return: true when a counter went back, as after a reset of the device.
+  */
+-static bool counters_went_back(const struct pon_fec_stats *last,
+-			       const struct pon_fec_stats *now)
++static bool counters_went_back(const struct ber_counters *last,
++			       const struct ber_counters *now)
+ {
+-	return now->total_codewords < last->total_codewords ||
+-	       now->corrected_bytes < last->corrected_bytes ||
++	return now->blocks < last->blocks || now->errors < last->errors ||
+ 	       now->uncorrectable < last->uncorrectable;
+ }
+ 
+ /**
+- * interval_get - the bit errors between two readings of the FEC counters
++ * interval_get - the bit errors between two readings of the counters
+  * @last: the counters of the call before
+  * @now: the counters read now
++ * @mode: the PON mode, an enum pon_mode value
+  * @iv: the interval, written
+  *
+  * Return: true when the interval is usable: no counter went back and it
+  * holds 10^BER_BITS_MIN_EXPONENT bits or more.
+  */
+-static bool interval_get(const struct pon_fec_stats *last,
+-			 const struct pon_fec_stats *now,
++static bool interval_get(const struct ber_counters *last,
++			 const struct ber_counters *now, uint32_t mode,
+ 			 struct ber_interval *iv)
+ {
++	uint64_t blocks = now->blocks - last->blocks;
++
+ 	if (counters_went_back(last, now))
+ 		return false;
+-	iv->bits = (now->total_codewords - last->total_codewords) *
+-		   FEC_CODEWORD_BITS;
+-	iv->errors = now->corrected_bytes - last->corrected_bytes +
++	iv->bip_frames = mode == PON_MODE_GPON ? blocks : 0;
++	iv->bits = blocks * (iv->bip_frames ? GTC_FRAME_BITS :
++					      FEC_CODEWORD_BITS);
++	iv->errors = now->errors - last->errors +
+ 		     (now->uncorrectable - last->uncorrectable) *
+ 		     FEC_UNCORRECTABLE_ERRORS;
+ 	return iv->bits >= omcid_decade(BER_BITS_MIN_EXPONENT);
+ }
+ 
+ /**
+- * ber_mode_served - whether the FEC constants of this file fit a PON mode
++ * fec_mode_served - whether the FEC constants of this file fit a PON mode
+  * @mode: an enum pon_mode value
+  *
+  * Return: true for XG-PON and XGS-PON, whose downstream FEC is RS(248, 216).
+  */
+-static bool ber_mode_served(uint32_t mode)
++static bool fec_mode_served(uint32_t mode)
+ {
+ 	return mode == PON_MODE_XG_PON || mode == PON_MODE_XGS_PON;
+ }
+@@ -158,7 +180,8 @@ static void alarm_set(struct omcid *onu, struct mib_inst *ani,
+  * @iv: the interval
+  *
+  * A threshold outside the valid range changes nothing. The alarm clears
+- * only when the ratio is BER_CLEAR_DECADES decades below the threshold.
++ * only when the ratio is BER_CLEAR_DECADES decades below the threshold. The
++ * BIP errors cannot tell 10^-3 from 10^-4, so 3 acts as BIP_THRESHOLD_MIN.
+  */
+ static void alarm_update(struct omcid *onu, struct mib_inst *ani,
+ 			 const struct ber_alarm *desc,
+@@ -168,6 +191,8 @@ static void alarm_update(struct omcid *onu, struct mib_inst *ani,
+ 
+ 	if (threshold < desc->threshold_min || threshold > desc->threshold_max)
+ 		return;
++	if (iv->bip_frames && threshold < BIP_THRESHOLD_MIN)
++		threshold = BIP_THRESHOLD_MIN;
+ 	if (ratio_reached(iv, threshold)) {
+ 		alarm_set(onu, ani, desc, iv, true);
+ 		return;
+@@ -176,6 +201,29 @@ static void alarm_update(struct omcid *onu, struct mib_inst *ani,
+ 		alarm_set(onu, ani, desc, iv, false);
+ }
+ 
++static void counters_update(struct omcid *onu, const struct ber_counters *now)
++{
++	struct mib_inst *ani = mib_inst_find(&onu->omci.mib, ME_CLASS_ANI_G,
++					     SEED_ANI_G);
++	struct ber_counters last = onu->ber.last;
++	bool last_set = onu->ber.last_set;
++	struct ber_interval iv;
++	unsigned int i;
++
++	if (onu->pon.caps.ploam != PON_PLOAM_STATE_O5) {
++		omcid_ber_restart(onu);
++		return;
++	}
++	onu->ber.last = *now;
++	onu->ber.last_set = true;
++	if (!last_set || !ani)
++		return;
++	if (!interval_get(&last, now, onu->pon.caps.mode, &iv))
++		return;
++	for (i = 0; i < ARRAY_SIZE(ber_alarms); i++)
++		alarm_update(onu, ani, &ber_alarms[i], &iv);
++}
++
+ /**
+  * omcid_ber_update - raise and clear signal fail and signal degrade
+  * @onu: the daemon
+@@ -199,33 +247,46 @@ static void alarm_update(struct omcid *onu, struct mib_inst *ani,
+  */
+ void omcid_ber_update(struct omcid *onu, const struct pon_fec_stats *fec)
+ {
+-	struct mib_inst *ani = mib_inst_find(&onu->omci.mib, ME_CLASS_ANI_G,
+-					     SEED_ANI_G);
+-	struct pon_fec_stats last = onu->ber.last;
+-	bool last_set = onu->ber.last_set;
+-	struct ber_interval iv;
+-	unsigned int i;
++	const struct ber_counters now = {
++		.blocks = fec->total_codewords,
++		.errors = fec->corrected_bytes,
++		.uncorrectable = fec->uncorrectable,
++	};
+ 
+-	if (onu->pon.caps.ploam != PON_PLOAM_STATE_O5 ||
+-	    !ber_mode_served(onu->pon.caps.mode)) {
+-		omcid_ber_restart(onu);
+-		return;
+-	}
+-	onu->ber.last = *fec;
+-	onu->ber.last_set = true;
+-	if (!last_set || !ani)
+-		return;
+-	if (!interval_get(&last, fec, &iv))
++	if (fec_mode_served(onu->pon.caps.mode))
++		counters_update(onu, &now);
++}
++
++/**
++ * omcid_ber_gtc_update - raise and clear the bit error alarms of a G-PON
++ * @onu: the daemon, of a device in the G-PON mode
++ * @tc: the counters of the TC layer, read now
++ *
++ * The alarms and the interval are those of omcid_ber_update(). The errors are
++ * the BIP errors of ITU-T G.984.3 clause 8.1.3.4 and a frame has 38880 bytes.
++ * A device without the two counters changes no alarm.
++ */
++void omcid_ber_gtc_update(struct omcid *onu, const struct pon_tc_stats *tc)
++{
++	const uint64_t *counter = tc->group[PON_TC_STATS_GROUP_GTC].counter;
++	const struct ber_counters now = {
++		.blocks = counter[PON_A_GTC_STATS_RX_FRAMES],
++		.errors = counter[PON_A_GTC_STATS_BIP_ERRORS],
++	};
++
++	if (!pon_tc_stats_has(tc, PON_TC_STATS_GROUP_GTC,
++			      PON_A_GTC_STATS_RX_FRAMES) ||
++	    !pon_tc_stats_has(tc, PON_TC_STATS_GROUP_GTC,
++			      PON_A_GTC_STATS_BIP_ERRORS))
+ 		return;
+-	for (i = 0; i < ARRAY_SIZE(ber_alarms); i++)
+-		alarm_update(onu, ani, &ber_alarms[i], &iv);
++	counters_update(onu, &now);
+ }
+ 
+ /**
+  * omcid_ber_restart - drop the interval under way
+  * @onu: the daemon
+  *
+- * The next reading of the FEC counters in O5 starts a new interval and
++ * The next reading of the counters in O5 starts a new interval and
+  * changes no alarm.
+  */
+ void omcid_ber_restart(struct omcid *onu)
+diff --git a/omcid/ber.h b/omcid/ber.h
+index 8c463b9..7d1348b 100644
+--- a/omcid/ber.h
++++ b/omcid/ber.h
+@@ -19,18 +19,25 @@
+ 
+ struct omcid;
+ 
++struct ber_counters {
++	uint64_t blocks;
++	uint64_t errors;
++	uint64_t uncorrectable;
++};
++
+ /**
+  * struct omcid_ber - the state of the bit error alarms
+- * @last: the FEC counters of the call before
++ * @last: the counters of the call before
+  * @last_set: whether @last holds a reading
+  */
+ struct omcid_ber {
+-	struct pon_fec_stats last;
++	struct ber_counters last;
+ 	bool last_set;
+ };
+ 
+ uint64_t omcid_decade(unsigned int exponent);
+ void omcid_ber_update(struct omcid *onu, const struct pon_fec_stats *fec);
++void omcid_ber_gtc_update(struct omcid *onu, const struct pon_tc_stats *tc);
+ void omcid_ber_restart(struct omcid *onu);
+ 
+ #endif
+diff --git a/omcid/pm_source.c b/omcid/pm_source.c
+index 34345b3..b0fa86d 100644
+--- a/omcid/pm_source.c
++++ b/omcid/pm_source.c
+@@ -607,13 +607,28 @@ static int ds_mgmt_read(struct omcid *onu, uint64_t *counters)
+ 		       counters);
+ }
+ 
++static void ber_sample(struct omcid *onu)
++{
++	struct pon_tc_stats tc;
++
++	if (onu->pon.caps.mode != PON_MODE_GPON) {
++		if (onu->fec.sampled)
++			omcid_ber_update(onu, &onu->fec.sample);
++		return;
++	}
++	if (!pon_tc_stats_get(&onu->pon.lib, onu->pon.caps.dev_id,
++			      1u << PON_TC_STATS_GROUP_GTC, &tc))
++		omcid_ber_gtc_update(onu, &tc);
++}
++
+ /**
+  * omcid_pm_sample - read the FEC counters once for a sample of PM counters
+  * @omci: the core
+  * @begin: true before the instances are sampled, false after the last
+  *
+  * The one read serves the FEC instances of the sample and the bit error
+- * ratio behind signal fail and signal degrade. The optical module is read at
++ * ratio behind signal fail and signal degrade, which a G-PON device takes
++ * from the counters of its TC layer instead. The optical module is read at
+  * the same time, for the optical alarms of the ANI-G.
+  */
+ void omcid_pm_sample(struct omci *omci, bool begin)
+@@ -624,11 +639,9 @@ void omcid_pm_sample(struct omci *omci, bool begin)
+ 	if (!begin)
+ 		return;
+ 	omcid_optics_alarms_sample(onu);
+-	if (pon_fec_get(&onu->pon.lib, onu->pon.caps.dev_id,
+-			&onu->fec.sample))
+-		return;
+-	onu->fec.sampled = true;
+-	omcid_ber_update(onu, &onu->fec.sample);
++	onu->fec.sampled = !pon_fec_get(&onu->pon.lib, onu->pon.caps.dev_id,
++					&onu->fec.sample);
++	ber_sample(onu);
+ }
+ 
+ /**
+diff --git a/omcid/test/test_ber.c b/omcid/test/test_ber.c
+index 112f2d7..925c5b5 100644
+--- a/omcid/test/test_ber.c
++++ b/omcid/test/test_ber.c
+@@ -3,6 +3,8 @@
+ #include <errno.h>
+ #include <string.h>
+ 
++#include <libubox/utils.h>
++
+ #include "omcid.h"
+ #include "seed.h"
+ #include "test.h"
+@@ -26,12 +28,22 @@
+ #define SD_10_RAISE		10
+ #define SF_3_RAISE		99517440
+ 
++#define GTC_FRAMES		80000ull
++#define GTC_BITS		(GTC_FRAMES * 311040)
++#define GTC_FRAMES_MIN		32151ull
++#define GTC_SD_RAISE		25
++#define GTC_SD_CLEAR		2
++#define GTC_SF_RAISE		172960
++#define GTC_SF_CLEAR		24883
++#define GTC_SATURATED		312000
++
+ #define ALARM_BYTE_SF		0x20
+ #define ALARM_BYTE_SD		0x10
+ 
+ static struct omcid onu;
+ static struct omcid_config cfg;
+ static struct pon_fec_stats fec;
++static struct pon_tc_stats gtc;
+ static struct mib_inst *ani;
+ static uint8_t alarm_sent[MIB_ALARM_BYTES];
+ static unsigned int alarms_sent;
+@@ -426,6 +438,136 @@ static void test_mode(void)
+ 	CHECK(sf());
+ }
+ 
++static void gtc_set(unsigned int attr, uint64_t value)
++{
++	gtc.group[PON_TC_STATS_GROUP_GTC].counter[attr] = value;
++	gtc.group[PON_TC_STATS_GROUP_GTC].has |= 1u << attr;
++}
++
++static void gtc_interval(uint64_t frames, uint64_t errors)
++{
++	const uint64_t *counter = gtc.group[PON_TC_STATS_GROUP_GTC].counter;
++
++	gtc_set(PON_A_GTC_STATS_RX_FRAMES,
++		counter[PON_A_GTC_STATS_RX_FRAMES] + frames);
++	gtc_set(PON_A_GTC_STATS_BIP_ERRORS,
++		counter[PON_A_GTC_STATS_BIP_ERRORS] + errors);
++	omcid_ber_gtc_update(&onu, &gtc);
++}
++
++static void gtc_setup(void)
++{
++	setup();
++	onu.pon.caps.mode = PON_MODE_GPON;
++	omcid_ber_restart(&onu);
++	memset(&gtc, 0, sizeof(gtc));
++	gtc_interval(1000, 1000000);
++}
++
++static void gtc_thresholds(unsigned int sf_threshold,
++			   unsigned int sd_threshold)
++{
++	mib_attr_uint_set(ani, ANI_G_SF_THRESHOLD, sf_threshold);
++	mib_attr_uint_set(ani, ANI_G_SD_THRESHOLD, sd_threshold);
++}
++
++static void test_gtc_levels(void)
++{
++	const char *line =
++		"<5>signal degrade raised, 25 errors in 24883200000 bits, threshold 1e-9\n";
++
++	gtc_setup();
++	CHECK_EQ(GTC_BITS, 24883200000ull);
++	gtc_interval(GTC_FRAMES, GTC_SD_RAISE - 1);
++	CHECK(!sd());
++	fake_backend.log_text[0] = '\0';
++	gtc_interval(GTC_FRAMES, GTC_SD_RAISE);
++	CHECK(sd());
++	CHECK(!sf());
++	CHECK(fake_log_has(line));
++	gtc_interval(GTC_FRAMES, GTC_SF_RAISE - 1);
++	CHECK(!sf());
++	gtc_interval(GTC_FRAMES, GTC_SF_RAISE);
++	CHECK(sf());
++	gtc_interval(GTC_FRAMES, GTC_SF_CLEAR + 1);
++	CHECK(sf());
++	gtc_interval(GTC_FRAMES, GTC_SF_CLEAR);
++	CHECK(!sf());
++	CHECK(sd());
++	gtc_interval(GTC_FRAMES, GTC_SD_CLEAR + 1);
++	CHECK(sd());
++	gtc_interval(GTC_FRAMES, GTC_SD_CLEAR);
++	CHECK(!sd());
++}
++
++static void test_gtc_saturation(void)
++{
++	unsigned int threshold;
++
++	for (threshold = 3; threshold <= 4; threshold++) {
++		gtc_setup();
++		gtc_thresholds(threshold, 5);
++		gtc_interval(GTC_FRAMES, GTC_SATURATED - 1);
++		CHECK(!sf());
++		CHECK(sd());
++		gtc_interval(GTC_FRAMES, GTC_SATURATED);
++		CHECK(sf());
++		gtc_interval(GTC_FRAMES, GTC_SF_RAISE);
++		CHECK(sf());
++		gtc_interval(GTC_FRAMES, GTC_SF_RAISE - 1);
++		CHECK(!sf());
++	}
++}
++
++static void test_gtc_interval(void)
++{
++	gtc_setup();
++	gtc_interval(GTC_FRAMES_MIN - 1, GTC_FRAMES_MIN * 4);
++	CHECK(!sf());
++	CHECK(!sd());
++	gtc_interval(GTC_FRAMES_MIN, GTC_FRAMES_MIN * 4);
++	CHECK(sf());
++	CHECK(sd());
++
++	gtc_set(PON_A_GTC_STATS_BIP_ERRORS, 0);
++	gtc_interval(GTC_FRAMES, 0);
++	CHECK(sf());
++	gtc_set(PON_A_GTC_STATS_RX_FRAMES, 0);
++	gtc_interval(GTC_FRAMES_MIN, 0);
++	CHECK(sf());
++	gtc_interval(GTC_FRAMES, 0);
++	CHECK(!sf());
++	CHECK(!sd());
++
++	omcid_ber_restart(&onu);
++	gtc_interval(GTC_FRAMES, GTC_SATURATED);
++	CHECK(!sd());
++	onu.pon.caps.ploam = PON_PLOAM_STATE_O1;
++	gtc_interval(GTC_FRAMES, GTC_SATURATED);
++	gtc_interval(GTC_FRAMES, GTC_SATURATED);
++	CHECK(!sd());
++}
++
++static void test_gtc_absent(void)
++{
++	static const uint64_t has[] = {
++		0,
++		1u << PON_A_GTC_STATS_RX_FRAMES,
++		1u << PON_A_GTC_STATS_BIP_ERRORS,
++	};
++	struct pon_tc_group *group = &gtc.group[PON_TC_STATS_GROUP_GTC];
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(has); i++) {
++		gtc_setup();
++		group->has = has[i];
++		group->counter[PON_A_GTC_STATS_RX_FRAMES] += GTC_FRAMES;
++		group->counter[PON_A_GTC_STATS_BIP_ERRORS] += GTC_SATURATED;
++		omcid_ber_gtc_update(&onu, &gtc);
++		CHECK(!sd());
++	}
++}
++
+ /**
+  * sample_run - advance the clock by one sample period and poll the core
+  */
+@@ -492,6 +634,43 @@ static void test_sample(void)
+ 	CHECK(!sd());
+ }
+ 
++static void test_gtc_sample(void)
++{
++	static const int refused[] = { -EINVAL, -EOPNOTSUPP };
++	unsigned int i;
++
++	setup();
++	onu.pon.caps.mode = PON_MODE_GPON;
++	omcid_ber_restart(&onu);
++	fake.fec_err = -EOPNOTSUPP;
++	fake_tc_stat_set(FAKE_TC_KEY(PON_TC_STATS_GROUP_GTC,
++				     PON_A_GTC_STATS_RX_FRAMES), 1);
++	fake_tc_stat_set(FAKE_TC_KEY(PON_TC_STATS_GROUP_GTC,
++				     PON_A_GTC_STATS_BIP_ERRORS), 0);
++	sample_run();
++	CHECK_EQ(fake.n_tc_stats_get, 1);
++	CHECK_EQ(fake.tc_stats_groups, 1u << PON_TC_STATS_GROUP_GTC);
++	fake_tc_stat_set(FAKE_TC_KEY(PON_TC_STATS_GROUP_GTC,
++				     PON_A_GTC_STATS_RX_FRAMES),
++			 1 + GTC_FRAMES);
++	fake_tc_stat_set(FAKE_TC_KEY(PON_TC_STATS_GROUP_GTC,
++				     PON_A_GTC_STATS_BIP_ERRORS),
++			 GTC_SD_RAISE);
++	sample_run();
++	CHECK(sd());
++	CHECK(!sf());
++	for (i = 0; i < ARRAY_SIZE(refused); i++) {
++		fake.tc_stats_err = refused[i];
++		sample_run();
++		CHECK(sd());
++	}
++
++	setup();
++	fake.fec_err = 0;
++	sample_run();
++	CHECK_EQ(fake.n_tc_stats_get, 0);
++}
++
+ /**
+  * main - run every case
+  *
+@@ -510,6 +689,11 @@ int main(void)
+ 	test_mib_reset();
+ 	test_outside_o5();
+ 	test_mode();
++	test_gtc_levels();
++	test_gtc_saturation();
++	test_gtc_interval();
++	test_gtc_absent();
++	test_gtc_sample();
+ 	omci_free(&onu.omci);
+ 	return test_report("test-ber");
+ }
+diff --git a/omcid/test/test_pm_source.c b/omcid/test/test_pm_source.c
+index 1df04c5..8f27bba 100644
+--- a/omcid/test/test_pm_source.c
++++ b/omcid/test/test_pm_source.c
+@@ -266,6 +266,7 @@ static void counters_fill(void)
+ 		[PON_TC_STATS_GROUP_XGTC] = PON_A_XGTC_STATS_MAX,
+ 		[PON_TC_STATS_GROUP_PLOAM_DS] = PON_A_PLOAM_DS_STATS_MAX,
+ 		[PON_TC_STATS_GROUP_PLOAM_US] = PON_A_PLOAM_US_STATS_MAX,
++		[PON_TC_STATS_GROUP_GTC] = PON_A_GTC_STATS_MAX,
+ 	};
+ 	unsigned int group, attr, key;
+ 
+@@ -294,6 +295,7 @@ static void bare_setup(void)
+ 	alarms_sent = 0;
+ 	memset(alarm_pdu, 0, sizeof(alarm_pdu));
+ 	onu.pon.caps.dev_id = DEV_ID;
++	onu.pon.caps.mode = caps.mode;
+ 	CHECK_EQ(omci_init(&onu.omci, &ops, &onu), 0);
+ 	omci_omcc_set(&onu.omci, true);
+ }
+-- 
+2.34.1
+

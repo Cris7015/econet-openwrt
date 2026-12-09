@@ -1,0 +1,335 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 15:18:16 +0100
+Subject: [PATCH] omcid: offload a service whose filter list holds the pushed
+ VID
+
+The lab OLT sends a VLAN tagging filter with each tagged service: one
+list entry, VID 60, forward operation 0x10. The list marked the GEM port
+no-offload, so a tagged service never reached the hardware.
+
+The UNI side operation adds the tag before the filter sees the frame. If
+the only entry is the VID of that tag, and the operation of G.988 Table
+9.3.11-1 passes it both ways, the filter drops no offloaded frame. Leave
+out the mark then, so that the GEM port keeps its pushed tag. The kernel
+keeps every download of such a port in software, as before.
+Other lists, P-bit, TCI, negative and destination filters still mark.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/model/model.c       |  33 +++++++++-
+ omcid/model/model.h       |   2 +
+ omcid/test/test_model.c   | 129 +++++++++++++++++++++++++++++++++++---
+ omcid/test/test_runtime.c |  46 ++++++++++++++
+ 4 files changed, 201 insertions(+), 9 deletions(-)
+
+diff --git a/omcid/model/model.c b/omcid/model/model.c
+index 9b270be..5f49a25 100644
+--- a/omcid/model/model.c
++++ b/omcid/model/model.c
+@@ -632,6 +632,8 @@ static void model_vlan_filter_decode(struct mib *mib, uint16_t port_me,
+ 		filter->tagged = forward_ops[op].tagged;
+ 		filter->field = forward_ops[op].field;
+ 		filter->untagged = forward_ops[op].untagged;
++	} else {
++		filter->reserved = true;
+ 	}
+ 	filter->n_entries = mib_attr_uint(vf, 3);
+ 	if (filter->n_entries > MODEL_VID_MAX)
+@@ -2951,6 +2953,30 @@ static bool filter_drops(const struct model_vlan_filter *filter, bool tagged)
+ 	       (tagged ? filter->tagged : filter->untagged) == FILTER_DISCARD;
+ }
+ 
++static bool filter_admits_push(const struct model_vlan_filter *filter,
++			       const struct model_push *push)
++{
++	if (filter->reserved || filter->n_entries != 1 ||
++	    (filter->tci[0] & 0xfff) != push->vid)
++		return false;
++	return filter->tagged == FILTER_BRIDGE ||
++	       (filter->tagged == FILTER_POSITIVE &&
++		filter->field == FILTER_FIELD_VID);
++}
++
++static bool port_list_filters(const struct desired *desired,
++			      const struct model_bridge *br,
++			      const struct model_bridge_port *port,
++			      const struct model_push *push)
++{
++	if (!port->filter.n_entries)
++		return false;
++	if (br->sfu || port->kind == PORT_MCAST || !push->set ||
++	    !tcrules_vlan_effective(&desired->uni_vlan))
++		return true;
++	return !filter_admits_push(&port->filter, push);
++}
++
+ static bool port_drops_routed(const struct desired *desired,
+ 			      const struct model_bridge *br,
+ 			      const struct model_bridge_port *port,
+@@ -2994,6 +3020,10 @@ static void gem_push_set(struct desired *desired, uint32_t gem_id,
+  * compiled onto the data interface, so they apply to every GEM port a
+  * steering rule can send a frame to.
+  *
++ * A list whose one entry is the VID of the tag that the UNI side of the VEIP
++ * service adds does not count, when the forward operation passes tagged frames
++ * of that VID in both directions.
++ *
+  * A VLAN tagging filter without a list decides on the presence of a tag alone.
+  * On the VEIP service it counts when it discards the frames of the router as
+  * they reach it: with the added tag, or without one. A new flow never gets as
+@@ -3018,7 +3048,8 @@ static void offload_mark(struct desired *desired)
+ 			bool steered = br->sfu && port->kind == PORT_MAPPER;
+ 			bool filtered = port->mac.n_entries ||
+ 					port->mac.preassign ||
+-					port->filter.n_entries ||
++					port_list_filters(desired, br, port,
++							  &push) ||
+ 					port_drops_routed(desired, br, port,
+ 							  &push);
+ 
+diff --git a/omcid/model/model.h b/omcid/model/model.h
+index 79d056a..fa2bb9f 100644
+--- a/omcid/model/model.h
++++ b/omcid/model/model.h
+@@ -594,6 +594,7 @@ struct model_vlan {
+  * @tagged: the action on tagged frames, enum model_filter_action
+  * @field: the field compared, enum model_filter_field
+  * @untagged: the action on untagged frames, enum model_filter_action
++ * @reserved: whether clause 9.3.11 does not define the forward operation
+  * @n_entries: the number of entries in @tci
+  * @tci: the filter list
+  */
+@@ -602,6 +603,7 @@ struct model_vlan_filter {
+ 	uint8_t tagged;
+ 	uint8_t field;
+ 	uint8_t untagged;
++	bool reserved;
+ 	unsigned int n_entries;
+ 	uint16_t tci[MODEL_VID_MAX];
+ };
+diff --git a/omcid/test/test_model.c b/omcid/test/test_model.c
+index 6e41099..bf2798a 100644
+--- a/omcid/test/test_model.c
++++ b/omcid/test/test_model.c
+@@ -2415,18 +2415,10 @@ static void test_offload_push_bridge(void)
+ 	t_push_bridge(EVTOCD_ASSOC_GEM_IWTP, 1);
+ 	t_push_check(0x8100, 60, 5);
+ 
+-	t_push_bridge(EVTOCD_ASSOC_VEIP, 0x0201);
+-	vid_filter_add(513, 60);
+-	t_push_check(0, 0, 0);
+-
+ 	t_push_bridge(EVTOCD_ASSOC_VEIP, 0x0201);
+ 	attr(inst(ME_CLASS_PORT_FILTER_PREASSIGN, 513), 3, 1);
+ 	t_push_check(0, 0, 0);
+ 
+-	t_push_bridge(EVTOCD_ASSOC_VEIP, 0x0201);
+-	vid_filter_add(2306, 60);
+-	t_push_check(0, 0, 0);
+-
+ 	t_push_bridge(EVTOCD_ASSOC_VEIP, 0x0201);
+ 	t_evtocd_add(EVTOCD_ASSOC_GEM_IWTP, 1, 100);
+ 	t_push_check(0, 0, 0);
+@@ -2478,6 +2470,122 @@ static void test_offload_push_filter_op(void)
+ 	t_push_check(0, 0, 0);
+ }
+ 
++static void t_push_list(uint16_t port_me, uint16_t vid, uint8_t op)
++{
++	t_push_bridge(EVTOCD_ASSOC_VEIP, 0x0201);
++	vid_filter_add(port_me, vid);
++	t_vlan_filter_op(port_me, op);
++}
++
++static void t_list_entry_add(uint16_t port_me, uint16_t tci)
++{
++	struct mib_inst *vf = mib_inst_find(fx_mib, ME_CLASS_VLAN_FILTER,
++					    port_me);
++	uint8_t list[24];
++
++	memcpy(list, mib_attr_ptr(vf, 1), sizeof(list));
++	omci_set_u16(list + 2, tci);
++	mib_attr_set(vf, 1, list);
++	attr(vf, 3, 2);
++}
++
++static void test_offload_push_list_op(uint16_t port_me)
++{
++	static const uint8_t passes[] = {
++		0x00, 0x02, 0x03, 0x04, 0x0f, 0x10, 0x15, 0x1c, 0x1d,
++	};
++	unsigned int op, i;
++
++	for (op = 0; op <= 0xff; op++) {
++		bool pass = false;
++
++		for (i = 0; i < ARRAY_SIZE(passes); i++)
++			pass |= passes[i] == op;
++		t_push_list(port_me, 60, op);
++		t_push_check(pass ? 0x8100 : 0, pass ? 60 : 0, pass ? 5 : 0);
++	}
++}
++
++static void test_offload_push_list(uint16_t port_me)
++{
++	t_push_list(port_me, 61, 0x10);
++	t_push_check(0, 0, 0);
++
++	t_push_list(port_me, 0xa000 | 60, 0x10);
++	t_push_check(0x8100, 60, 5);
++
++	t_push_list(port_me, 60, 0x10);
++	t_list_entry_add(port_me, 61);
++	t_push_check(0, 0, 0);
++
++	t_push_list(port_me, 61, 0x10);
++	t_list_entry_add(port_me, 60);
++	t_push_check(0, 0, 0);
++
++	t_push_list(port_me, 60, 0x10);
++	mib_inst_delete(fx_mib, mib_inst_find(fx_mib, ME_CLASS_EVTOCD,
++					      0x0a01));
++	t_push_check(0, 0, 0);
++
++	t_push_list(port_me, 60, 0x10);
++	attr(inst(ME_CLASS_PORT_FILTER_PREASSIGN, port_me), 3, 1);
++	t_push_check(0, 0, 0);
++
++	t_push_bridge(EVTOCD_ASSOC_GEM_IWTP, 1);
++	vid_filter_add(port_me, 60);
++	t_push_check(0, 0, 0);
++}
++
++static void t_sfu_bridge_add(void)
++{
++	struct mib_inst *me;
++
++	me = inst(ME_CLASS_GEM_CTP, 0x0b01);
++	attr(me, 1, 3000);
++	attr(me, 2, 0x8001);
++	attr(me, 3, GEM_DIR_BIDIR);
++	me = inst(ME_CLASS_GEM_IWTP, 0x0b01);
++	attr(me, 1, 0x0b01);
++	attr(me, 2, IWTP_OPTION_BRIDGE);
++	inst(ME_CLASS_BRIDGE, 0x0b01);
++	me = inst(ME_CLASS_BRIDGE_PORT, 0x0b01);
++	attr(me, BRIDGE_PORT_BRIDGE_ID, 0x0b01);
++	attr(me, BRIDGE_PORT_TP_TYPE, BRIDGE_PORT_TP_PPTP_UNI);
++	attr(me, BRIDGE_PORT_TP_POINTER, seed_uni_instance(0));
++	me = inst(ME_CLASS_BRIDGE_PORT, 0x0b02);
++	attr(me, BRIDGE_PORT_BRIDGE_ID, 0x0b01);
++	attr(me, BRIDGE_PORT_TP_TYPE, BRIDGE_PORT_TP_GEM_IWTP);
++	attr(me, BRIDGE_PORT_TP_POINTER, 0x0b01);
++}
++
++static void test_offload_push_list_other(void)
++{
++	struct desired des;
++
++	t_push_list(513, 60, 0x10);
++	vid_filter_add(2306, 60);
++	t_push_check(0x8100, 60, 5);
++	t_push_list(513, 60, 0x10);
++	vid_filter_add(2306, 61);
++	t_push_check(0, 0, 0);
++
++	t_push_list(4095, 60, 0x10);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	CHECK(model_gem_find(&des, 4095)->no_offload);
++	CHECK(!model_gem_find(&des, 4095)->push.set);
++	CHECK(model_gem_find(&des, 2306)->push.set);
++	mib_clear(fx_mib);
++
++	t_push_bridge(EVTOCD_ASSOC_VEIP, 0x0201);
++	t_sfu_bridge_add();
++	vid_filter_add(0x0b02, 60);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	CHECK(model_gem_find(&des, 3000));
++	CHECK(model_gem_find(&des, 3000)->no_offload);
++	CHECK(model_gem_find(&des, 2306)->push.set);
++	mib_clear(fx_mib);
++}
++
+ static void test_offload_mark_ani(void)
+ {
+ 	struct desired des;
+@@ -5328,6 +5436,11 @@ int main(void)
+ 	test_offload_push_refused();
+ 	test_offload_push_bridge();
+ 	test_offload_push_filter_op();
++	test_offload_push_list_op(2306);
++	test_offload_push_list_op(513);
++	test_offload_push_list(2306);
++	test_offload_push_list(513);
++	test_offload_push_list_other();
+ 	test_offload_filter_op_other();
+ 	test_offload_mark_ani();
+ 	test_mapper_downstream_gem();
+diff --git a/omcid/test/test_runtime.c b/omcid/test/test_runtime.c
+index e707c9b..c3c1d8c 100644
+--- a/omcid/test/test_runtime.c
++++ b/omcid/test/test_runtime.c
+@@ -692,6 +692,51 @@ static void t_lab_provision(const char *const *last)
+ 	fake_timer_fire(onu->apply.quiet_timer);
+ }
+ 
++static void test_lab_filter_list(void)
++{
++	static const char *const service_removed[] = {
++		"c4b5460a00ab0105",
++		"c4b6460a00540105",
++	};
++	static const char *const service_tagged[] = {
++		"c4c6440a00540105003c0000000000000000000000000000000000000000"
++		"00001001",
++		"c4ca440a00ab01050a0201",
++		"c4cc480a00ab01053800810081",
++		"c4cd480a00ab01050400f0000000f0000000000f0000000001e4",
++	};
++	static const char *const tag_removed[] = {
++		"c4d2460a00ab0105",
++	};
++
++	t_lab_dev(PON_PLOAM_STATE_O5);
++	t_lab_start();
++	t_lab_provision(NULL);
++	CHECK(!fake.gems[0].push_set);
++
++	t_lab_replay(service_removed, ARRAY_SIZE(service_removed));
++	t_lab_replay(service_tagged, ARRAY_SIZE(service_tagged));
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK_EQ(fake.n_gems, 1);
++	CHECK_EQ(fake.gems[0].id, 261);
++	CHECK(!fake.gems[0].no_offload);
++	CHECK(fake.gems[0].push_set);
++	CHECK_EQ(fake.gems[0].push_tpid, 0x8100);
++	CHECK_EQ(fake.gems[0].push_vid, 60);
++	CHECK_EQ(fake.gems[0].push_pbit, 0);
++	CHECK_EQ(apply_audit(onu), 0);
++
++	fake.n_log = 0;
++	t_lab_replay(tag_removed, ARRAY_SIZE(tag_removed));
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK_EQ(fake_log_count("gem-del 261"), 1);
++	CHECK_EQ(fake_log_count("gem-new 261"), 1);
++	CHECK(fake.gems[0].no_offload);
++	CHECK(!fake.gems[0].push_set);
++	CHECK_EQ(apply_audit(onu), 0);
++	t_stop();
++}
++
+ static void test_lab_lock(void)
+ {
+ 	static const char *const lock[] = { "b748480a0149020180000100" };
+@@ -3579,6 +3624,7 @@ int main(void)
+ 	test_omcc_request();
+ 	test_change_waits();
+ 	test_lab_offload();
++	test_lab_filter_list();
+ 	test_lab_lock();
+ 	test_restart_opens();
+ 	test_restart_closes();
+-- 
+2.34.1
+

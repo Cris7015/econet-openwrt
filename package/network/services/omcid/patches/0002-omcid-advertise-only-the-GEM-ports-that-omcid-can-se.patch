@@ -1,0 +1,131 @@
+From c12da25cc72c30852da8e82502b09282a35dcdf9 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 12:24:10 +0100
+Subject: [PATCH] omcid: advertise only the GEM ports that omcid can serve
+
+The ONU2-G reported the GEM port capacity of the PON device as attribute
+9, the total number of GEM ports the ONU supports (ITU-T G.988 clause
+9.1.2). The model holds MODEL_GEM_MAX GEM ports and drops the rest, so an
+OLT that used the advertised 4094 ports of the EN751221 lost every port
+above 128.
+
+Report the lower of the two numbers.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/README.md                 |  3 +++
+ omcid/seed.c                    |  7 ++++++-
+ omcid/test/scripts/gpon-mib.olt |  4 ++++
+ omcid/test/test_core.c          | 28 ++++++++++++++++++++++++++++
+ 4 files changed, 41 insertions(+), 1 deletion(-)
+
+diff --git a/omcid/README.md b/omcid/README.md
+index 8ab4a07..a69a635 100644
+--- a/omcid/README.md
++++ b/omcid/README.md
+@@ -867,6 +867,9 @@ not what the OLT asked for then. `model` and `audit` report each count:
+ | `port_filters_dropped` | network devices that get filters of their own | 32 |
+ | `kernel_links_dropped` | GEM network devices and subscriber ports in the link dump, `audit` only | 64 |
+ 
++The ONU2-G (ME 257 attribute 9) advertises the GEM ports the PON device
++reports, at most 128.
++
+ `maps_dropped`, `filters_dropped` and `kernel_filters_dropped` are
+ reported and logged, and do not count as a mismatch.
+ 
+diff --git a/omcid/seed.c b/omcid/seed.c
+index 9c7090a..c7c98c4 100644
+--- a/omcid/seed.c
++++ b/omcid/seed.c
+@@ -466,6 +466,11 @@ static void seed_omci_me(struct omci *omci)
+ 	}
+ }
+ 
++static uint32_t gem_ports_max(const struct seed_caps *caps)
++{
++	return caps->max_gems < MODEL_GEM_MAX ? caps->max_gems : MODEL_GEM_MAX;
++}
++
+ /**
+  * seed_mib - create the ONU-created managed entities
+  * @omci: the core, with an empty MIB
+@@ -512,7 +517,7 @@ void seed_mib(struct omci *omci, const struct omcid_config *cfg,
+ 	attr_uint(inst, 6, caps->max_tconts * SEED_QUEUES_PER_PORT);
+ 	attr_uint(inst, 7, caps->max_tconts);
+ 	attr_uint(inst, 8, 1);
+-	attr_uint(inst, 9, caps->max_gems);
++	attr_uint(inst, 9, gem_ports_max(caps));
+ 	attr_bytes(inst, 11, connectivity, 2);
+ 	attr_uint(inst, 12, 0);
+ 	attr_bytes(inst, 13, flexibility, 2);
+diff --git a/omcid/test/scripts/gpon-mib.olt b/omcid/test/scripts/gpon-mib.olt
+index 549ed97..780f0fc 100644
+--- a/omcid/test/scripts/gpon-mib.olt
++++ b/omcid/test/scripts/gpon-mib.olt
+@@ -10,6 +10,10 @@ mib_upload
+ get 257 0 0x4000
+ expect result 0
+ expect attr a4
++# 128 GEM ports: olt-sim reports 256, the model holds 128
++get 257 0 0x0080
++expect result 0
++expect attr 0080
+ # ONU-G: no extended TC-layer option of ITU-T G.984.3
+ get 256 0 0x0010
+ expect result 0
+diff --git a/omcid/test/test_core.c b/omcid/test/test_core.c
+index 3f18d00..32be42d 100644
+--- a/omcid/test/test_core.c
++++ b/omcid/test/test_core.c
+@@ -14,6 +14,7 @@
+ 
+ #include <libubox/utils.h>
+ 
++#include "model/model.h"
+ #include "omci/omci.h"
+ #include "omci/tables.h"
+ #include "seed.h"
+@@ -4219,6 +4220,32 @@ static void test_seed_connectivity(void)
+ 	omci_free(&seeded);
+ }
+ 
++static uint64_t t_seed_gem_ports(uint32_t max_gems)
++{
++	struct seed_caps caps = seed_caps;
++	struct mib_inst *onu2;
++	struct omci seeded;
++	uint64_t ports;
++
++	caps.max_gems = max_gems;
++	memset(&seed_cfg, 0, sizeof(seed_cfg));
++	CHECK_EQ(omci_init(&seeded, &seed_ops, &mock), 0);
++	mib_clear(&seeded.mib);
++	seed_mib(&seeded, &seed_cfg, &caps);
++	onu2 = mib_inst_find(&seeded.mib, ME_CLASS_ONU2_G, 0);
++	ports = mib_attr_uint(onu2, 9);
++	omci_free(&seeded);
++	return ports;
++}
++
++static void test_seed_gem_ports(void)
++{
++	CHECK_EQ(t_seed_gem_ports(32), 32);
++	CHECK_EQ(t_seed_gem_ports(MODEL_GEM_MAX), MODEL_GEM_MAX);
++	CHECK_EQ(t_seed_gem_ports(MODEL_GEM_MAX + 1), MODEL_GEM_MAX);
++	CHECK_EQ(t_seed_gem_ports(4094), MODEL_GEM_MAX);
++}
++
+ /**
+  * test_seed_scheduling - the T-CONT is strict, its scheduler WRR, its
+  *			  queues point at no scheduler
+@@ -4488,6 +4515,7 @@ int main(void)
+ 	test_seed_cardholder();
+ 	test_seed_veip_uni_g();
+ 	test_seed_connectivity();
++	test_seed_gem_ports();
+ 	test_seed_scheduling();
+ 	test_seed_olt_g();
+ 	test_seed_tc_layer();
+-- 
+2.34.1
+

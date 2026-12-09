@@ -1,0 +1,934 @@
+From a2fa5af5ad727538bd1a21abce7ffe31e8e883bb Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 15:06:54 +0100
+Subject: [PATCH] omcid: join two one-way GEM CTPs with one Port-ID
+
+ITU-T G.988 clause 9.2.3 lets an upstream and a downstream GEM port
+network CTP share a Port-ID. The kernel has one GEM port for each id.
+omcid used the first CTP alone, so one direction had no traffic.
+
+Make one bidirectional GEM port. The upstream CTP gives the T-CONT, the
+queue and the upstream policer, the downstream CTP its policer. The device
+joins the bridge through the port of the upstream CTP and takes its
+downstream filters from the port of the other one.
+
+A port that only receives no longer turns a later port with the same VLAN
+filter into a multicast copy, which had no upstream unicast.
+---
+ omcid/README.md         |  10 ++
+ omcid/apply/tcrules.c   | 103 ++++++++++++++++++-
+ omcid/model/model.c     | 221 +++++++++++++++++++++++++++++++++++++---
+ omcid/model/model.h     |  19 +++-
+ omcid/status.c          |   3 +-
+ omcid/test/fixtures.c   |  35 +++++++
+ omcid/test/fixtures.h   |   2 +
+ omcid/test/test_apply.c |  48 +++++++++
+ omcid/test/test_model.c | 166 ++++++++++++++++++++++++++++++
+ 9 files changed, 584 insertions(+), 23 deletions(-)
+
+diff --git a/omcid/README.md b/omcid/README.md
+index a110bff..8c0e4db 100644
+--- a/omcid/README.md
++++ b/omcid/README.md
+@@ -812,6 +812,16 @@ its own. It declares each bridge, the ports of each bridge and each
+ interface to netifd, and netifd creates the bridge, adds the ports, sets
+ the flags of the ports and brings everything up.
+ 
++An OLT can give an upstream and a downstream GEM port network CTP the same
++Port-ID (ITU-T G.988 clause 9.2.3). The kernel has one GEM port for each
++Port-ID, so omcid makes one bidirectional GEM port of the two:
++
++- The upstream CTP gives the T-CONT, the queue and the upstream policer.
++- The downstream CTP gives the downstream policer.
++- The device joins the bridge through the port of the upstream CTP. The
++  downstream filters are those of the port of the downstream CTP.
++- `model` shows the second CTP with the state `joined`.
++
+ netifd names its own bridges `br-<device>`. A network configuration
+ must therefore not declare a device `sfu<n>`.
+ 
+diff --git a/omcid/apply/tcrules.c b/omcid/apply/tcrules.c
+index 7cad43d..79dfaf8 100644
+--- a/omcid/apply/tcrules.c
++++ b/omcid/apply/tcrules.c
+@@ -3413,6 +3413,73 @@ static void gem_port_compile(struct tc_filters *out, const struct desired *des,
+ 			    &port->filter, police_chain(gem, TC_CHAIN_STEP3));
+ }
+ 
++/**
++ * direction_keep - remove the filters of the other direction
++ * @out: the filters
++ * @start: the first filter to look at
++ * @dir: OA_EGRESS or OA_INGRESS, the direction to keep
++ */
++static void direction_keep(struct tc_filters *out, unsigned int start,
++			   uint8_t dir)
++{
++	unsigned int i, n = start;
++
++	for (i = start; i < out->n; i++) {
++		if (out->f[i].dir == dir)
++			out->f[n++] = out->f[i];
++	}
++	out->n = n;
++}
++
++/**
++ * ds_port_of - the bridge port that holds the downstream rules of a GEM port
++ * @des: the desired state
++ * @gem: the GEM port
++ *
++ * Return: the port, or NULL when the port of the GEM port holds them.
++ */
++static const struct model_bridge_port *
++ds_port_of(const struct desired *des, const struct model_gem *gem)
++{
++	const struct model_bridge *bridge = des->bridges;
++	unsigned int i;
++
++	if (!gem->ds_port_set)
++		return NULL;
++	for (; bridge < des->bridges + des->n_bridges; bridge++) {
++		for (i = 0; i < bridge->n_ports; i++) {
++			if (bridge->ports[i].me_id == gem->ds_port)
++				return &bridge->ports[i];
++		}
++	}
++	return NULL;
++}
++
++/**
++ * gem_ports_compile - the filters of a GEM network device in a bridge
++ * @out: the filters, empty
++ * @des: the desired state
++ * @port: the bridge port that holds the GEM port
++ * @gem: the GEM port
++ *
++ * The downstream rules are those of ds_port_of(), when there is such a port.
++ */
++static void gem_ports_compile(struct tc_filters *out, const struct desired *des,
++			      const struct model_bridge_port *port,
++			      const struct model_gem *gem)
++{
++	const struct model_bridge_port *ds_port = ds_port_of(des, gem);
++	unsigned int start;
++
++	gem_port_compile(out, des, port, gem);
++	if (!ds_port)
++		return;
++	direction_keep(out, 0, OA_EGRESS);
++	start = out->n;
++	gem_port_compile(out, des, ds_port, gem);
++	direction_keep(out, start, OA_INGRESS);
++}
++
+ /**
+  * iphost_compile - the filters of an IP host that rides its GEM port alone
+  * @out: the filters
+@@ -3456,6 +3523,34 @@ static void iphost_compile(struct tc_filters *out,
+ 				   &host->mac, TC_CHAIN_STEP4);
+ }
+ 
++/**
++ * iphost_ports_compile - iphost_compile() with the port of each direction
++ * @out: the filters, empty
++ * @des: the desired state
++ * @host: the bridge port of the IP host
++ * @port: the bridge port that holds the GEM port
++ * @gem: the GEM port
++ *
++ * The downstream rules are those of ds_port_of(), when there is such a port.
++ */
++static void iphost_ports_compile(struct tc_filters *out,
++				 const struct desired *des,
++				 const struct model_bridge_port *host,
++				 const struct model_bridge_port *port,
++				 const struct model_gem *gem)
++{
++	const struct model_bridge_port *ds_port = ds_port_of(des, gem);
++	unsigned int start;
++
++	iphost_compile(out, host, port, gem);
++	if (!ds_port)
++		return;
++	direction_keep(out, 0, OA_EGRESS);
++	start = out->n;
++	iphost_compile(out, host, ds_port, gem);
++	direction_keep(out, start, OA_INGRESS);
++}
++
+ static const struct model_bridge_port *
+ /**
+  * port_of_kind - the first bridge port of a kind
+@@ -3577,7 +3672,7 @@ static void iphost_device_compile(const struct desired *des,
+ 	dev = device_new(plan, gem->ifname);
+ 	if (!dev)
+ 		return;
+-	iphost_compile(&dev->filters, host, port, gem);
++	iphost_ports_compile(&dev->filters, des, host, port, gem);
+ 	handles_set(&dev->filters);
+ }
+ 
+@@ -3767,7 +3862,7 @@ static void veip_devices_compile(const struct desired *des,
+ 		if (!dev)
+ 			continue;
+ 		if (port)
+-			gem_port_compile(&dev->filters, des, port, gem);
++			gem_ports_compile(&dev->filters, des, port, gem);
+ 		else
+ 			catch_all(&dev->filters, OA_INGRESS, TC_CHAIN_STEP1,
+ 				  OA_CTL_PASS, 0);
+@@ -3873,8 +3968,8 @@ void tcrules_devices_compile(const struct desired *des, struct tc_plan *plan)
+ 					continue;
+ 				if (model_port_gem_bridged(des, port,
+ 							   gem->gem_id))
+-					gem_port_compile(&dev->filters, des,
+-							 port, gem);
++					gem_ports_compile(&dev->filters, des,
++							  port, gem);
+ 				else
+ 					mapper_member_compile(&dev->filters,
+ 							      des, port, gem);
+diff --git a/omcid/model/model.c b/omcid/model/model.c
+index cad6712..0f6d7c3 100644
+--- a/omcid/model/model.c
++++ b/omcid/model/model.c
+@@ -399,6 +399,7 @@ static void gems_collect(struct mib *mib, enum omci_tc_layer tc_layer,
+ 		gem->gem_id = mib_attr_uint(inst, 1);
+ 		dir = mib_attr_uint(inst, 3);
+ 		gem->dir = dir ? dir : GEM_DIR_BIDIR;
++		gem->ctp_dir = gem->dir;
+ 		gem->tcont_index = tcont_index_of(desired,
+ 						  mib_attr_uint(inst, 2));
+ 		if (tc_layer != OMCI_TC_LAYER_G984)
+@@ -474,6 +475,85 @@ static struct model_gem *gem_live_find(struct desired *desired, uint32_t gem_id)
+ 	return index < 0 ? NULL : &desired->gems[index];
+ }
+ 
++/**
++ * key_ring_join - the key ring of a GEM port of two one-way CTPs
++ * @up: the key ring of the upstream CTP
++ * @down: the key ring of the downstream CTP
++ *
++ * Return: the key ring that encrypts each direction as its CTP asks.
++ */
++static uint32_t key_ring_join(uint32_t up, uint32_t down)
++{
++	if (up == PON_GEM_KEY_RING_UNICAST)
++		return up;
++	if (down == PON_GEM_KEY_RING_UNICAST)
++		return PON_GEM_KEY_RING_UNICAST_DOWNSTREAM;
++	return down;
++}
++
++/**
++ * gem_join - make one GEM port of two one-way ones with the same id
++ * @gem: the GEM port that stays live
++ * @other: the one with the opposite direction
++ */
++static void gem_join(struct model_gem *gem, struct model_gem *other)
++{
++	bool upstream = gem->dir == GEM_DIR_UPSTREAM;
++	const struct model_gem up = upstream ? *gem : *other;
++	const struct model_gem down = upstream ? *other : *gem;
++
++	gem->dir = GEM_DIR_BIDIR;
++	gem->tcont_index = up.tcont_index;
++	gem->hwq = up.hwq;
++	gem->key_ring = key_ring_join(up.key_ring, down.key_ring);
++	gem->police_us_set = up.police_us_set;
++	gem->police_us = up.police_us;
++	gem->police_ds_set = down.police_ds_set;
++	gem->police_ds = down.police_ds;
++	other->state = GEM_STATE_JOINED;
++}
++
++/**
++ * gems_join - join the one-way GEM ports that share an id
++ * @desired: the desired state, with its GEM ports
++ *
++ * ITU-T G.988 clause 9.2.3 lets an upstream and a downstream GEM port network
++ * CTP name one Port-ID. The kernel has one GEM port for each id, so the first
++ * live one takes the direction it lacks from the next live one that has it.
++ */
++static void gems_join(struct desired *desired)
++{
++	unsigned int i;
++
++	for (i = 0; i < desired->n_gems; i++) {
++		struct model_gem *other = &desired->gems[i];
++		struct model_gem *gem = gem_live_find(desired, other->gem_id);
++
++		if (!gem || other->state != GEM_STATE_LIVE)
++			continue;
++		if ((gem->dir ^ other->dir) == GEM_DIR_BIDIR)
++			gem_join(gem, other);
++	}
++}
++
++/**
++ * gem_upstream - the live GEM port a CTP sends its upstream frames to
++ * @desired: the desired state, with its GEM ports
++ * @gem: the GEM port of the CTP, or NULL
++ *
++ * Return: the GEM port, or NULL when the CTP carries only downstream traffic
++ * (ITU-T G.988 clause 9.2.3 direction 2) or is not live.
++ */
++static struct model_gem *gem_upstream(struct desired *desired,
++				      struct model_gem *gem)
++{
++	if (!gem || gem->ctp_dir == GEM_DIR_DOWNSTREAM)
++		return NULL;
++	if (gem->state == GEM_STATE_JOINED)
++		return gem_live_find(desired, gem->gem_id);
++	return gem->state == GEM_STATE_LIVE ? gem : NULL;
++}
++
+ /**
+  * gem_of_iwtp - the GEM port of a GEM interworking termination point
+  * @mib: the MIB
+@@ -696,8 +776,8 @@ static void mapper_decode(struct mib *mib, struct desired *desired,
+ 			continue;
+ 		}
+ 		gem = gem_of_iwtp(mib, desired, ME_CLASS_GEM_IWTP, iwtp_id);
+-		if (!gem || gem->state != GEM_STATE_LIVE ||
+-		    gem->dir == GEM_DIR_DOWNSTREAM)
++		gem = gem_upstream(desired, gem);
++		if (!gem)
+ 			continue;
+ 		table->gem_of_pbit[i] = gem->gem_id;
+ 	}
+@@ -943,8 +1023,8 @@ static void iwtp_rules(struct mib *mib, struct desired *desired,
+ 	struct mib_inst *port;
+ 	struct model_vlan_filter filter;
+ 
+-	if (!gem || gem->state != GEM_STATE_LIVE ||
+-	    gem->dir == GEM_DIR_DOWNSTREAM || gem->netdev)
++	gem = gem_upstream(desired, gem);
++	if (!gem || gem->netdev)
+ 		return;
+ 	if (option != IWTP_OPTION_BRIDGE)
+ 		return;
+@@ -1253,10 +1333,98 @@ static void port_gem_add(struct model_bridge_port *port,
+ 		return;
+ 	for (i = 0; i < port->n_gems; i++) {
+ 		if (port->gem_ids[i] == gem->gem_id)
+-			return;
++			break;
+ 	}
+-	if (port->n_gems < MODEL_PORT_GEMS_MAX)
++	if (i == MODEL_PORT_GEMS_MAX)
++		return;
++	if (i == port->n_gems)
+ 		port->gem_ids[port->n_gems++] = gem->gem_id;
++	port->gem_dirs[i] |= gem->ctp_dir;
++}
++
++/**
++ * port_gem_index - the position of a GEM port in a bridge port
++ * @port: the bridge port
++ * @gem_id: the GEM port id
++ * @dirs: the directions its entry must have
++ *
++ * Return: the index into the GEM ports of @port, or -1 for none.
++ */
++static int port_gem_index(const struct model_bridge_port *port, uint32_t gem_id,
++			  uint8_t dirs)
++{
++	unsigned int i;
++
++	for (i = 0; i < port->n_gems; i++) {
++		if (port->gem_ids[i] == gem_id && port->gem_dirs[i] == dirs)
++			return i;
++	}
++	return -1;
++}
++
++/**
++ * port_gem_remove - take a GEM port off a bridge port
++ * @port: the bridge port
++ * @index: the index into its GEM ports
++ */
++static void port_gem_remove(struct model_bridge_port *port, unsigned int index)
++{
++	unsigned int after = --port->n_gems - index;
++
++	memmove(&port->gem_ids[index], &port->gem_ids[index + 1],
++		after * sizeof(port->gem_ids[0]));
++	memmove(&port->gem_dirs[index], &port->gem_dirs[index + 1],
++		after * sizeof(port->gem_dirs[0]));
++}
++
++/**
++ * gem_port_place - put a joined GEM port on one port of a bridge
++ * @bridge: the bridge
++ * @gem: the GEM port
++ *
++ * A network device can be one Linux bridge port only. When two bridge ports
++ * hold the two directions, the one that sends upstream keeps the GEM port and
++ * the other one stays the source of its downstream rules.
++ */
++static void gem_port_place(struct model_bridge *bridge, struct model_gem *gem)
++{
++	struct model_bridge_port *up = NULL;
++	unsigned int i;
++	int index;
++
++	for (i = 0; i < bridge->n_ports && !up; i++) {
++		if (port_gem_index(&bridge->ports[i], gem->gem_id,
++				   GEM_DIR_UPSTREAM) >= 0)
++			up = &bridge->ports[i];
++	}
++	for (i = 0; up && i < bridge->n_ports; i++) {
++		index = port_gem_index(&bridge->ports[i], gem->gem_id,
++				       GEM_DIR_DOWNSTREAM);
++		if (index < 0)
++			continue;
++		port_gem_remove(&bridge->ports[i], index);
++		gem->ds_port_set = true;
++		gem->ds_port = bridge->ports[i].me_id;
++	}
++}
++
++/**
++ * gem_ports_place - put each joined GEM port on one port of a bridge
++ * @desired: the desired state, with its GEM ports
++ * @bridge: the bridge, with its ports
++ */
++static void gem_ports_place(struct desired *desired,
++			    struct model_bridge *bridge)
++{
++	unsigned int i;
++
++	for (i = 0; i < desired->n_gems; i++) {
++		struct model_gem *gem = &desired->gems[i];
++
++		if (gem->state == GEM_STATE_LIVE && gem->dir == GEM_DIR_BIDIR &&
++		    gem->ctp_dir != GEM_DIR_BIDIR)
++			gem_port_place(bridge, gem);
++	}
+ }
+ 
+ /**
+@@ -1421,7 +1589,8 @@ static bool port_downstream_only(struct desired *desired,
+ 
+ 		if (!gem)
+ 			continue;
+-		if (gem->dir != GEM_DIR_DOWNSTREAM)
++		if (gem->dir != GEM_DIR_DOWNSTREAM &&
++		    port->gem_dirs[i] != GEM_DIR_DOWNSTREAM)
+ 			return false;
+ 		live++;
+ 	}
+@@ -2001,6 +2170,7 @@ static void bridges_collect(struct mib *mib, const struct omcid_config *cfg,
+ 				continue;
+ 			port_collect(mib, cfg, desired, bridge, port_inst);
+ 		}
++		gem_ports_place(desired, bridge);
+ 		for (i = 0; i < bridge->n_ports; i++) {
+ 			uni |= bridge->ports[i].kind == PORT_UNI &&
+ 			       bridge->ports[i].device[0];
+@@ -2082,7 +2252,7 @@ const struct model_bridge *model_veip_bridge(const struct desired *desired)
+  *
+  * A GEM port whose VLAN filter repeats the filter of an earlier GEM port
+  * gets a network device, so that a copy of each multicast frame reaches
+- * it.
++ * it. A port that only receives from the PON does not count.
+  */
+ static void bridge_flood_mark(struct desired *desired,
+ 			      struct model_bridge *bridge)
+@@ -2092,10 +2262,11 @@ static void bridge_flood_mark(struct desired *desired,
+ 	for (i = 1; i < bridge->n_ports; i++) {
+ 		struct model_bridge_port *port = &bridge->ports[i];
+ 
+-		if (port->kind != PORT_GEM)
++		if (port->kind != PORT_GEM || port->receive_only)
+ 			continue;
+ 		for (j = 0; j < i; j++) {
+ 			if (bridge->ports[j].kind == PORT_GEM &&
++			    !bridge->ports[j].receive_only &&
+ 			    !memcmp(&bridge->ports[j].filter, &port->filter,
+ 				    sizeof(port->filter)))
+ 				break;
+@@ -2208,7 +2379,7 @@ bool model_path_complete(const struct desired *desired)
+  * @port: the bridge port
+  *
+  * Return: true for a GEM or mapper port with a steering rule for one of
+- * its GEM ports.
++ * its upstream GEM ports.
+  */
+ static bool port_mapped(const struct desired *desired,
+ 			const struct model_bridge_port *port)
+@@ -2218,7 +2389,8 @@ static bool port_mapped(const struct desired *desired,
+ 	if (port->kind != PORT_GEM && port->kind != PORT_MAPPER)
+ 		return false;
+ 	for (i = 0; i < port->n_gems; i++) {
+-		if (model_gem_mapped(desired, port->gem_ids[i]))
++		if (port->gem_dirs[i] != GEM_DIR_DOWNSTREAM &&
++		    model_gem_mapped(desired, port->gem_ids[i]))
+ 			return true;
+ 	}
+ 	return false;
+@@ -2724,6 +2896,25 @@ static void gem_no_offload(struct desired *desired, uint32_t gem_id)
+ 		gem->no_offload = true;
+ }
+ 
++/**
++ * port_no_offload - keep the flows of a bridge port away from the offload
++ * @desired: the desired state
++ * @port: the bridge port, which holds GEM ports or the downstream rules of one
++ */
++static void port_no_offload(struct desired *desired,
++			    const struct model_bridge_port *port)
++{
++	unsigned int i;
++
++	for (i = 0; i < port->n_gems; i++)
++		gem_no_offload(desired, port->gem_ids[i]);
++	for (i = 0; i < desired->n_gems; i++) {
++		if (desired->gems[i].ds_port_set &&
++		    desired->gems[i].ds_port == port->me_id)
++			desired->gems[i].no_offload = true;
++	}
++}
++
+ static bool veip_ports_steered(const struct desired *desired)
+ {
+ 	unsigned int i;
+@@ -2811,7 +3002,7 @@ static void offload_mark(struct desired *desired)
+ {
+ 	struct model_push push = { 0 };
+ 	bool veip_filtered = false;
+-	unsigned int i, j, gem_index;
++	unsigned int i, j;
+ 	bool pushed = veip_push_get(desired, &push);
+ 
+ 	for (i = 0; i < desired->n_bridges; i++) {
+@@ -2830,10 +3021,7 @@ static void offload_mark(struct desired *desired)
+ 			if (!tcrules_vlan_effective(&port->vlan) && !steered &&
+ 			    !filtered)
+ 				continue;
+-			for (gem_index = 0; gem_index < port->n_gems;
+-			     gem_index++)
+-				gem_no_offload(desired,
+-					       port->gem_ids[gem_index]);
++			port_no_offload(desired, port);
+ 		}
+ 	}
+ 
+@@ -2912,6 +3100,7 @@ void model_build(struct mib *mib, const struct omcid_config *cfg,
+ 	tconts_collect(mib, out);
+ 	scheds_collect(mib, out);
+ 	gems_collect(mib, tc_layer, out);
++	gems_join(out);
+ 	out->onu_locked = model_onu_locked(mib);
+ 	out->veip_locked = model_veip_locked(mib);
+ 	if (out->onu_locked)
+diff --git a/omcid/model/model.h b/omcid/model/model.h
+index f50ec72..79d056a 100644
+--- a/omcid/model/model.h
++++ b/omcid/model/model.h
+@@ -47,6 +47,7 @@
+ #define TCONT_ALLOC_UNASSIGNED		0xffff
+ #define TCONT_ALLOC_UNASSIGNED_GPON	0x00ff
+ 
++#define GEM_DIR_UPSTREAM		1
+ #define GEM_DIR_DOWNSTREAM		2
+ #define GEM_DIR_BIDIR			3
+ 
+@@ -207,12 +208,15 @@
+  * @GEM_STATE_UNSUPPORTED_TCONT: an upstream GEM port on a T-CONT at
+  *				 an index of MODEL_TCONT_MAX or above, which
+  *				 the reconciler does not set
++ * @GEM_STATE_JOINED: a one-way GEM port that is part of the live GEM port with
++ *		      the same id and the opposite direction
+  */
+ enum model_gem_state {
+ 	GEM_STATE_LIVE,
+ 	GEM_STATE_NO_TCONT,
+ 	GEM_STATE_UNSUPPORTED_KEY_RING,
+ 	GEM_STATE_UNSUPPORTED_TCONT,
++	GEM_STATE_JOINED,
+ };
+ 
+ /**
+@@ -388,8 +392,10 @@ struct model_push {
+  * struct model_gem - a GEM port
+  * @me_id: the GEM port network CTP instance
+  * @gem_id: the GEM port id
+- * @dir: the direction of ITU-T G.988 clause 9.2.3: 1 upstream,
+- *	 GEM_DIR_DOWNSTREAM or GEM_DIR_BIDIR
++ * @dir: the direction of ITU-T G.988 clause 9.2.3: GEM_DIR_UPSTREAM,
++ *	 GEM_DIR_DOWNSTREAM or GEM_DIR_BIDIR. The live GEM port of two joined
++ *	 ones is GEM_DIR_BIDIR
++ * @ctp_dir: the direction of the GEM port network CTP itself
+  * @tcont_index: the index of its T-CONT, -1 for none
+  * @key_ring: the encryption key ring
+  * @state: enum model_gem_state
+@@ -406,6 +412,9 @@ struct model_push {
+  *	     GEM port to that device, as the port of a VEIP bridge whose rules
+  *	     the mapper of the data interface cannot hold
+  * @bridge_me: the MAC bridge service profile the device joins
++ * @ds_port_set: whether @ds_port holds a bridge port
++ * @ds_port: the bridge port instance whose rules apply to the downstream
++ *	     frames, when it is not the one that holds the GEM port
+  * @ifname: the name of the device
+  * @mapper: the gem-mapper network device the upstream frames of the GEM
+  *	    port go through, empty for the mapper of the data interface
+@@ -416,6 +425,7 @@ struct model_gem {
+ 	uint16_t me_id;
+ 	uint32_t gem_id;
+ 	uint32_t dir;
++	uint32_t ctp_dir;
+ 	int tcont_index;
+ 	uint32_t key_ring;
+ 	uint8_t state;
+@@ -430,6 +440,8 @@ struct model_gem {
+ 	bool flood;
+ 	bool steered;
+ 	uint16_t bridge_me;
++	bool ds_port_set;
++	uint16_t ds_port;
+ 	char ifname[IFNAMSIZ];
+ 	char mapper[IFNAMSIZ];
+ 	bool mac_set;
+@@ -688,6 +700,8 @@ struct model_iphost {
+  * @device: the network device of a UNI port
+  * @n_gems: the number of GEM ports in @gem_ids
+  * @gem_ids: the GEM ports of the port
++ * @gem_dirs: the directions of the GEM port network CTPs behind each entry of
++ *	      @gem_ids, a mask of GEM_DIR_UPSTREAM and GEM_DIR_DOWNSTREAM
+  * @filter: its VLAN tagging filter
+  * @mac: its MAC filters
+  * @vlan: its extended VLAN tagging operation, on an SFU bridge
+@@ -708,6 +722,7 @@ struct model_bridge_port {
+ 	char device[IFNAMSIZ];
+ 	unsigned int n_gems;
+ 	uint32_t gem_ids[MODEL_PORT_GEMS_MAX];
++	uint8_t gem_dirs[MODEL_PORT_GEMS_MAX];
+ 	struct model_vlan_filter filter;
+ 	struct model_mac_filter mac;
+ 	struct model_vlan vlan;
+diff --git a/omcid/status.c b/omcid/status.c
+index e57d6c2..78ed41f 100644
+--- a/omcid/status.c
++++ b/omcid/status.c
+@@ -12,7 +12,8 @@
+ static struct ob_msg *msg;
+ 
+ static const char * const gem_state_names[] = {
+-	"live", "no-tcont", "unsupported-key-ring", "unsupported-tcont"
++	"live", "no-tcont", "unsupported-key-ring", "unsupported-tcont",
++	"joined"
+ };
+ 
+ static const char * const omcc_source_names[] = {
+diff --git a/omcid/test/fixtures.c b/omcid/test/fixtures.c
+index 0cb1f0f..f6a8212 100644
+--- a/omcid/test/fixtures.c
++++ b/omcid/test/fixtures.c
+@@ -522,3 +522,38 @@ void mcast_fill(void)
+ 	attr(me, MCAST_SUBSCR_PROFILE, 1);
+ 	attr(me, MCAST_SUBSCR_MAX_GROUPS, 8);
+ }
++
++/**
++ * gem_ctp_split - make two one-way GEM port network CTPs of one
++ * @first: the CTP, which keeps the other direction
++ * @second: the new CTP, with the Port-ID and the T-CONT of @first
++ * @second_dir: the direction of @second
++ */
++void gem_ctp_split(uint16_t first, uint16_t second, uint8_t second_dir)
++{
++	struct mib_inst *one = mib_inst_find(fx_mib, ME_CLASS_GEM_CTP, first);
++	struct mib_inst *two = inst(ME_CLASS_GEM_CTP, second);
++
++	attr(two, 1, mib_attr_uint(one, 1));
++	attr(two, 2, mib_attr_uint(one, 2));
++	attr(one, 3, GEM_DIR_BIDIR ^ second_dir);
++	attr(two, 3, second_dir);
++}
++
++/**
++ * gem_port_add - add a bridge port on a GEM port network CTP
++ * @port: the bridge port instance
++ * @bridge: the bridge
++ * @ctp: the CTP, whose GEM interworking termination point has the same id
++ */
++void gem_port_add(uint16_t port, uint16_t bridge, uint16_t ctp)
++{
++	struct mib_inst *me = inst(ME_CLASS_GEM_IWTP, ctp);
++
++	attr(me, 1, ctp);
++	attr(me, 2, IWTP_OPTION_BRIDGE);
++	me = inst(ME_CLASS_BRIDGE_PORT, port);
++	attr(me, BRIDGE_PORT_BRIDGE_ID, bridge);
++	attr(me, BRIDGE_PORT_TP_TYPE, BRIDGE_PORT_TP_GEM_IWTP);
++	attr(me, BRIDGE_PORT_TP_POINTER, ctp);
++}
+diff --git a/omcid/test/fixtures.h b/omcid/test/fixtures.h
+index 7172413..dbe3d64 100644
+--- a/omcid/test/fixtures.h
++++ b/omcid/test/fixtures.h
+@@ -28,6 +28,8 @@ void vlan_row(struct mib_inst *evtocd, uint8_t f_outer_prio,
+ 	      uint8_t t_inner_prio, uint16_t t_inner_vid, uint8_t t_inner_tpid);
+ void mib_fill(uint8_t sched_policy);
+ void sfu_fill(void);
++void gem_ctp_split(uint16_t first, uint16_t second, uint8_t second_dir);
++void gem_port_add(uint16_t port, uint16_t bridge, uint16_t ctp);
+ void sfu_mapper_fill(void);
+ void uni_mapper_fill(void);
+ void iphost_fill(bool with_uni);
+diff --git a/omcid/test/test_apply.c b/omcid/test/test_apply.c
+index e71c499..6d45851 100644
+--- a/omcid/test/test_apply.c
++++ b/omcid/test/test_apply.c
+@@ -714,6 +714,53 @@ static void test_gem_port_shared(void)
+ 	mib_clear(fx_mib);
+ }
+ 
++/**
++ * t_gem_joined - two one-way CTPs with one Port-ID give one GEM port
++ * @second_dir: the direction of the second CTP, on a T-CONT of its own
++ * @tcont_index: the T-CONT of the upstream one
++ */
++static void t_gem_joined(uint8_t second_dir, int tcont_index)
++{
++	const struct ob_network *net = &fake_backend.network;
++	struct mib_inst *second;
++	uint64_t deletes;
++	unsigned int run;
++
++	setup();
++	sfu_fill();
++	attr(inst(ME_CLASS_TCONT, 0x8002), 1, 1025);
++	gem_ctp_split(2, 3, second_dir);
++	second = mib_inst_find(fx_mib, ME_CLASS_GEM_CTP, 3);
++	attr(second, 2, 0x8002);
++	gem_port_add(0x0103, 1, 3);
++	CHECK_EQ(apply_run(&onu), 0);
++	CHECK_EQ(fake.n_gems, 1);
++	CHECK_EQ(fake.gems[0].dir, PON_GEM_DIR_BIDIR);
++	CHECK_EQ(fake.gems[0].tcont_index, tcont_index);
++	CHECK_EQ(onu.apply.limits.gem_settings, 0);
++	CHECK_EQ(net->n_bridges, 1);
++	CHECK_EQ(net->bridges[0].n_ports, 2);
++
++	deletes = onu.apply.stats.deletes;
++	for (run = 0; run < 3; run++)
++		CHECK_EQ(apply_run(&onu), 0);
++	CHECK_EQ(onu.apply.stats.deletes, deletes);
++	CHECK_EQ(apply_audit(&onu), 0);
++	mib_clear(fx_mib);
++}
++
++/**
++ * test_gem_joined - the kernel gets one bidirectional GEM port
++ *
++ * ITU-T G.988 clause 9.2.3 lets an upstream and a downstream CTP share a
++ * Port-ID, in either order.
++ */
++static void test_gem_joined(void)
++{
++	t_gem_joined(GEM_DIR_DOWNSTREAM, 1);
++	t_gem_joined(GEM_DIR_UPSTREAM, 2);
++}
++
+ /**
+  * queue_add - add an upstream priority queue
+  * @instance: the managed entity ID of the queue
+@@ -2151,6 +2198,7 @@ int main(void)
+ 	test_links_dropped();
+ 	test_gems_dropped();
+ 	test_gem_port_shared();
++	test_gem_joined();
+ 	test_limits_once();
+ 	test_limits_settle();
+ 	test_tcont_beyond();
+diff --git a/omcid/test/test_model.c b/omcid/test/test_model.c
+index fc0b1ff..6e41099 100644
+--- a/omcid/test/test_model.c
++++ b/omcid/test/test_model.c
+@@ -4203,6 +4203,171 @@ static void test_receive_only(void)
+ 	mib_clear(fx_mib);
+ }
+ 
++/**
++ * t_vid_filter - let a bridge port pass one VID only
++ * @port_me: the bridge port
++ * @vid: the VID
++ */
++static void t_vid_filter(uint16_t port_me, uint16_t vid)
++{
++	struct mib_inst *me = inst(ME_CLASS_VLAN_FILTER, port_me);
++	uint8_t list[24] = { 0 };
++
++	omci_set_u16(list, vid);
++	mib_attr_set(me, 1, list);
++	attr(me, 2, 0x10);
++	attr(me, 3, 1);
++}
++
++static unsigned int t_vid_count(const struct tc_filters *fs, uint8_t dir,
++				int vid)
++{
++	unsigned int i, n = 0;
++
++	for (i = 0; i < fs->n; i++)
++		n += fs->f[i].dir == dir && fs->f[i].match.outer_vid == vid;
++	return n;
++}
++
++/**
++ * t_joined_sfu - the two CTPs of a GEM port sit on two ports of an SFU bridge
++ * @down_port: the bridge port of the downstream CTP
++ */
++static void t_joined_sfu(uint16_t down_port)
++{
++	const struct model_bridge_port *up, *down;
++	const struct tc_filters *fs;
++	unsigned int i, devices = 0;
++	struct desired des;
++
++	sfu_fill();
++	gem_ctp_split(2, 3, GEM_DIR_DOWNSTREAM);
++	attr(mib_inst_find(fx_mib, ME_CLASS_GEM_CTP, 2), 9, 0);
++	attr(mib_inst_find(fx_mib, ME_CLASS_GEM_CTP, 3), 9, 2);
++	gem_port_add(down_port, 1, 3);
++	t_vid_filter(0x0102, 100);
++	t_vid_filter(down_port, 200);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++
++	CHECK_EQ(des.gems[0].state, GEM_STATE_LIVE);
++	CHECK_EQ(des.gems[0].dir, GEM_DIR_BIDIR);
++	CHECK_EQ(des.gems[0].tcont_index, 1);
++	CHECK(des.gems[0].police_ds_set);
++	CHECK(des.gems[0].no_offload);
++	CHECK_EQ(des.gems[1].state, GEM_STATE_JOINED);
++	up = port_of(&des.bridges[0], 0x0102);
++	down = port_of(&des.bridges[0], down_port);
++	CHECK(up && up->n_gems == 1 && !up->receive_only);
++	CHECK(up && up->brport.learning && up->brport.bcast_flood);
++	CHECK(down && !down->n_gems);
++
++	tcrules_devices_compile(&des, &plan);
++	for (i = 0; i < plan.n; i++)
++		devices += !strcmp(plan.dev[i]->name, "gem3000");
++	CHECK_EQ(devices, 1);
++	fs = t_device("gem3000");
++	CHECK(fs && t_vid_count(fs, OA_EGRESS, 100));
++	CHECK(fs && !t_vid_count(fs, OA_EGRESS, 200));
++	CHECK(fs && t_vid_count(fs, OA_INGRESS, 200));
++	CHECK(fs && !t_vid_count(fs, OA_INGRESS, 100));
++	CHECK(fs && t_policers(fs, OA_INGRESS) == 1);
++	mib_clear(fx_mib);
++}
++
++/**
++ * t_joined_veip - the steering of the VEIP path does not see the join
++ * @mapper: whether the upstream CTP is behind the 802.1p mapper
++ * @down_bridge: the bridge of the downstream CTP; the service is on bridge 0
++ * @down_port: the bridge port of the downstream CTP
++ */
++static void t_joined_veip(bool mapper, uint16_t down_bridge,
++			  uint16_t down_port)
++{
++	struct desired whole, des;
++	struct mib_inst *port, *veip;
++
++	mib_fill(SCHED_POLICY_STRICT);
++	port = mib_inst_find(fx_mib, ME_CLASS_BRIDGE_PORT, 1);
++	CHECK(port);
++	if (!port)
++		return;
++	if (down_bridge) {
++		inst(ME_CLASS_BRIDGE, down_bridge);
++		inst(ME_CLASS_VEIP, 0x0202);
++		veip = inst(ME_CLASS_BRIDGE_PORT, 0x0701);
++		attr(veip, BRIDGE_PORT_BRIDGE_ID, down_bridge);
++		attr(veip, BRIDGE_PORT_TP_TYPE, BRIDGE_PORT_TP_VEIP);
++		attr(veip, BRIDGE_PORT_TP_POINTER, 0x0202);
++	}
++	if (!mapper) {
++		attr(port, BRIDGE_PORT_TP_TYPE, BRIDGE_PORT_TP_GEM_IWTP);
++		attr(mib_inst_find(fx_mib, ME_CLASS_GEM_IWTP, 1), 2,
++		     IWTP_OPTION_BRIDGE);
++	}
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &whole);
++	CHECK(whole.n_maps > 0);
++
++	gem_ctp_split(1, 2, GEM_DIR_DOWNSTREAM);
++	gem_port_add(down_port, down_bridge, 2);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	CHECK_EQ(des.gems[0].dir, GEM_DIR_BIDIR);
++	CHECK_EQ(des.gems[0].hwq, whole.gems[0].hwq);
++	CHECK(!des.gems[0].netdev);
++	CHECK_EQ(des.n_maps, whole.n_maps);
++	CHECK(!memcmp(des.maps, whole.maps, sizeof(des.maps)));
++	CHECK(!memcmp(&des.veip_mapper, &whole.veip_mapper,
++		      sizeof(des.veip_mapper)));
++	CHECK_EQ(des.n_mapdevs, 0);
++	mib_clear(fx_mib);
++}
++
++/**
++ * t_joined_ring - the key ring of a joined GEM port
++ * @up: the key ring of the upstream CTP
++ * @down: the key ring of the downstream CTP
++ * @want: the key ring of the GEM port
++ */
++static void t_joined_ring(uint8_t up, uint8_t down, uint8_t want)
++{
++	struct desired des;
++
++	sfu_fill();
++	gem_ctp_split(2, 3, GEM_DIR_UPSTREAM);
++	attr(mib_inst_find(fx_mib, ME_CLASS_GEM_CTP, 3), 10, up);
++	attr(mib_inst_find(fx_mib, ME_CLASS_GEM_CTP, 2), 10, down);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	CHECK_EQ(des.gems[0].dir, GEM_DIR_BIDIR);
++	CHECK_EQ(des.gems[0].key_ring, want);
++	mib_clear(fx_mib);
++}
++
++/**
++ * test_gem_joined - an upstream and a downstream CTP share a Port-ID
++ *
++ * ITU-T G.988 clause 9.2.3 allows it. They give one bidirectional GEM port,
++ * whose device joins the bridge through the port of the upstream CTP and
++ * takes its downstream filters from the port of the downstream one.
++ */
++static void test_gem_joined(void)
++{
++	t_joined_sfu(0x0100);
++	t_joined_sfu(0x0103);
++	t_joined_veip(true, 0, 0);
++	t_joined_veip(true, 0, 0x0fff);
++	t_joined_veip(true, 7, 0x0fff);
++	t_joined_veip(false, 0, 0);
++	t_joined_veip(false, 0, 0x0fff);
++	t_joined_veip(false, 7, 0x0fff);
++	t_joined_ring(PON_GEM_KEY_RING_NONE, PON_GEM_KEY_RING_NONE,
++		      PON_GEM_KEY_RING_NONE);
++	t_joined_ring(PON_GEM_KEY_RING_NONE, PON_GEM_KEY_RING_UNICAST,
++		      PON_GEM_KEY_RING_UNICAST_DOWNSTREAM);
++	t_joined_ring(PON_GEM_KEY_RING_UNICAST, PON_GEM_KEY_RING_UNICAST,
++		      PON_GEM_KEY_RING_UNICAST);
++	t_joined_ring(PON_GEM_KEY_RING_NONE, PON_GEM_KEY_RING_BROADCAST,
++		      PON_GEM_KEY_RING_BROADCAST);
++}
++
+ /**
+  * t_mac_row - add a row to the MAC filter table of a bridge port
+  * @port_me: the bridge port, whose ME 49 is created when missing
+@@ -5189,6 +5354,7 @@ int main(void)
+ 	test_handle_content();
+ 	test_police_per_gem();
+ 	test_receive_only();
++	test_gem_joined();
+ 	test_mac_filters();
+ 	test_rate_limit();
+ 	test_uni_mapper();
+-- 
+2.34.1
+

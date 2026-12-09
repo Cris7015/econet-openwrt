@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 17:45:39 +0100
+Subject: [PATCH] omcid: write the TPID of a tagging rule whose filter leaves
+ it open
+
+A rule of the extended VLAN tagging operation (ME 171, ITU-T G.988 clause
+9.3.13) can take a tag with any TPID and put the same P-bit and VID back
+with a fixed TPID, for example to turn a C-tag into an S-tag. tcrules.c
+called such a rule a pass rule, because it did not compare the TPID when
+the filter left it open. The upstream filter got no vlan action, and the
+frame left with the TPID it came with. Nothing counted the rule as
+unsupported.
+
+Compare the TPID in every case. With an open TPID in the filter, the tag
+is the same only if the treatment copies the TPID of the removed tag, so
+the decode notes that.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/apply/tcrules.c   |  9 ++++-
+ omcid/test/test_model.c | 73 +++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 81 insertions(+), 1 deletion(-)
+
+diff --git a/omcid/apply/tcrules.c b/omcid/apply/tcrules.c
+index 19ae6b8..95509f0 100644
+--- a/omcid/apply/tcrules.c
++++ b/omcid/apply/tcrules.c
+@@ -193,6 +193,7 @@ enum open_field {
+  * @add_outer: the rule adds @outer
+  * @inner: the inner tag the rule adds
+  * @outer: the outer tag the rule adds
++ * @tpid_copied: @inner takes the TPID of the tag the rule removes
+  * @open: the field the rule takes from each frame
+  * @open_outer: the open field is a field of @outer, not of @inner
+  * @open_from_outer: an open P-bit comes from the outer tag of the filter
+@@ -209,6 +210,7 @@ struct rule_treatment {
+ 	bool add_outer;
+ 	struct tag inner;
+ 	struct tag outer;
++	bool tpid_copied;
+ 	enum open_field open;
+ 	bool open_outer;
+ 	bool open_from_outer;
+@@ -803,6 +805,10 @@ static bool rule_treatment_decode(const struct model_vlan *vlan,
+ 			return false;
+ 		treatment->inner.pbit = pbit;
+ 		treatment->inner.vid = vid;
++		treatment->tpid_copied =
++			rule->t_inner_tpid == EVTOCD_TPID_COPY_OUTER ||
++			(rule->t_inner_tpid == EVTOCD_TPID_COPY_INNER &&
++			 filter->vlans == 1);
+ 	}
+ 	if (rule->t_outer_prio != EVTOCD_PRIO_NONE) {
+ 		treatment->add_outer = true;
+@@ -904,7 +910,8 @@ static bool treatment_is_noop(const struct rule_filter *filter,
+ 	    !treatment->add_outer)
+ 		return have->vid == treatment->inner.vid &&
+ 		       have->pbit == treatment->inner.pbit &&
+-		       (!have->tpid || have->tpid == treatment->inner.tpid);
++		       (have->tpid ? have->tpid == treatment->inner.tpid :
++				     treatment->tpid_copied);
+ 	return false;
+ }
+ 
+diff --git a/omcid/test/test_model.c b/omcid/test/test_model.c
+index 745ac3f..5f431e8 100644
+--- a/omcid/test/test_model.c
++++ b/omcid/test/test_model.c
+@@ -4371,6 +4371,77 @@ static void test_copy_tpid(void)
+ 	mib_clear(fx_mib);
+ }
+ 
++static void t_tpid_rule(uint8_t f_prio, uint8_t f_tpid, uint8_t t_tpid)
++{
++	struct mib_inst *evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++
++	vlan_row(evtocd, 15, 4096, f_prio, 200, f_tpid, 0, 1, 15, 0, 0,
++		 f_prio == 8 ? EVTOCD_PRIO_COPY_INNER : f_prio, 200, t_tpid);
++}
++
++static void t_tpid_check(uint8_t f_prio, uint8_t f_tpid, uint8_t t_tpid,
++			 uint16_t written)
++{
++	static struct tc_filters fs;
++	struct desired des;
++	unsigned int i, n = 0;
++
++	t_tpid_rule(f_prio, f_tpid, t_tpid);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	tcrules_compile(&des, &fs);
++	CHECK_EQ(fs.unsupported, 0);
++	for (i = 0; i < fs.n; i++) {
++		const struct oa_filter *filter = &fs.f[i];
++
++		if (filter->dir != OA_EGRESS || filter->chain != TC_CHAIN_UNI ||
++		    filter->prio == TC_PRIO_CATCH_ALL)
++			continue;
++		CHECK_EQ(filter->n_vlan_ops, written ? 1 : 0);
++		if (written)
++			CHECK_EQ(filter->vlan_ops[0].tpid, written);
++		n++;
++	}
++	CHECK(n > 0);
++	mib_clear(fx_mib);
++}
++
++static void test_tpid_copy_inner(void)
++{
++	static struct tc_filters fs;
++	struct mib_inst *evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++	struct desired des;
++	unsigned int i, n = 0;
++
++	vlan_row(evtocd, 3, 200, 5, 300, EVTOCD_TPID_FILTER_ANY, 0, 1, 15, 0, 0,
++		 3, 200, EVTOCD_TPID_COPY_INNER);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	tcrules_compile(&des, &fs);
++	for (i = 0; i < fs.n; i++) {
++		const struct oa_filter *filter = &fs.f[i];
++
++		if (filter->dir != OA_EGRESS || !filter->match.inner_tpid)
++			continue;
++		CHECK_EQ(filter->n_vlan_ops, 1);
++		CHECK_EQ(filter->vlan_ops[0].tpid, filter->match.inner_tpid);
++		n++;
++	}
++	CHECK_EQ(n, 2);
++	mib_clear(fx_mib);
++}
++
++static void test_tpid_rewrite(void)
++{
++	t_tpid_check(3, EVTOCD_TPID_FILTER_ANY, EVTOCD_TPID_OUTPUT_DEI0,
++		     ETH_TYPE_8021AD);
++	t_tpid_check(8, EVTOCD_TPID_FILTER_ANY, EVTOCD_TPID_OUTPUT_DEI0,
++		     ETH_TYPE_8021AD);
++	t_tpid_check(3, EVTOCD_TPID_FILTER_ANY, EVTOCD_TPID_8100,
++		     ETH_TYPE_8021Q);
++	t_tpid_check(3, EVTOCD_TPID_FILTER_ANY, EVTOCD_TPID_COPY_INNER, 0);
++	t_tpid_check(3, EVTOCD_TPID_FILTER_ANY, EVTOCD_TPID_COPY_OUTER, 0);
++	t_tpid_check(3, EVTOCD_TPID_FILTER_8100, EVTOCD_TPID_8100, 0);
++}
++
+ /**
+  * test_two_copied_pbits - a rule that copies both priorities
+  *
+@@ -4546,6 +4617,8 @@ int main(void)
+ 	test_veip_steer_gem();
+ 	test_veip_mapdev();
+ 	test_copy_tpid();
++	test_tpid_rewrite();
++	test_tpid_copy_inner();
+ 	test_two_copied_pbits();
+ 	test_ds_replace_both();
+ 	test_quirks();

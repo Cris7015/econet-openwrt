@@ -1,0 +1,277 @@
+From d04dbe49b9dba7df14f6a0957e6af64fe5c7119b Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 15:03:04 +0100
+Subject: [PATCH] omcid: refuse a Port-ID or alloc-id that a G-PON cannot have
+
+The Port-ID and the alloc-id of ITU-T G.984.3 have 12 bits, and alloc-id
+254 is the broadcast one. omcid answered success to any 16-bit value. The
+kernel then refused the port or the T-CONT, and the OLT did not know.
+
+Answer result 3, parameter error, as ITU-T G.988 clause A.1.1 defines it
+for a value out of range, and keep the old value. Port-ID 0 is refused
+too, because the kernel serves no port 0. 0x00ff and 0xffff still take
+the alloc-id away from a T-CONT.
+
+The other PON modes do not change.
+---
+ omcid/README.md                        | 11 ++-
+ omcid/me/hooks.c                       | 98 +++++++++++++++++++++++++-
+ omcid/test/scripts/gpon-id-range.olt   | 48 +++++++++++++
+ omcid/test/scripts/xgspon-id-range.olt |  9 +++
+ omcid/test/test_runtime.c              |  2 +-
+ 5 files changed, 161 insertions(+), 7 deletions(-)
+ create mode 100644 omcid/test/scripts/gpon-id-range.olt
+ create mode 100644 omcid/test/scripts/xgspon-id-range.olt
+
+diff --git a/omcid/README.md b/omcid/README.md
+index 843b139..a110bff 100644
+--- a/omcid/README.md
++++ b/omcid/README.md
+@@ -520,6 +520,11 @@ request then runs. If the OMCC is still not ready, the PDU is from a session
+ that ended. omcid does not run it, because the kernel refuses the answer,
+ and counts it in `rx_omcc_down`.
+ 
++The Port-ID and the alloc-id of a G-PON have 12 bits. omcid answers result 3,
++parameter error, to a Port-ID outside 1 to 4095 and to an alloc-id that is 254
++or above 4095, and changes nothing. An alloc-id of 0x00ff or 0xffff takes the
++alloc-id away from the T-CONT.
++
+ The encryption state of a GEM port network CTP (attribute 8) is what the
+ `pon` family reports with `encrypted` of `gem-get`. An encrypted port reads
+ the security mode of the ONU2-G, any other port reads 0. omcid asks the
+@@ -911,9 +916,9 @@ Values that depart from the text and stay, as in the vendor stack:
+ - The UNI counter of the GEM port network CTP (ME 268 attribute 6) and
+   the PPTP counter of the GEM interworking TP (ME 266 attribute 5) are
+   supported and read 0.
+-- The Alloc-ID of a T-CONT (ME 262 attribute 1) takes any value at the
+-  Set; omcid checks no range of the PON mode. The kernel refuses a value
+-  out of range when omcid applies it.
++- In XG-PON and XGS-PON mode the Alloc-ID of a T-CONT (ME 262 attribute 1)
++  takes any value at the Set. The kernel refuses a value out of range when
++  omcid applies it. In G-PON mode omcid checks it (section "PON modes").
+ - The last member query interval of the multicast operations profile
+   (ME 309 attribute 14) reads 0 after a create, where clause 9.3.27
+   gives the default 10 (1 s). The model reads 0 as that default.
+diff --git a/omcid/me/hooks.c b/omcid/me/hooks.c
+index 3e47504..739a092 100644
+--- a/omcid/me/hooks.c
++++ b/omcid/me/hooks.c
+@@ -36,6 +36,12 @@
+ #define GEM_CTP_KEY_RING		10
+ #define GEM_CTP_UNENCRYPTED		0
+ 
++#define TCONT_ALLOC_ID			1
++#define GPON_ALLOC_ID_BROADCAST		254
++#define GPON_ALLOC_ID_MAX		4095
++#define GPON_PORT_ID_MIN		1
++#define GPON_PORT_ID_MAX		4095
++
+ #define ANI_G_OPTICAL_LEVEL	10
+ #define ANI_G_RESPONSE_TIME	13
+ #define ANI_G_TRANSMIT_LEVEL	14
+@@ -562,8 +568,67 @@ static uint16_t gem_ctp_get_live(struct omci *omci, struct mib_inst *inst,
+ 	return 0;
+ }
+ 
++/**
++ * gem_port_id_check - check a Port-ID against the TC layer of the PON
++ * @omci: the core
++ * @port_id: the Port-ID
++ *
++ * The Port-ID of a G-PON has 12 bits (ITU-T G.984.3 clause 5.5.5). The kernel
++ * serves no port 0.
++ *
++ * Return: OMCI_RESULT_OK, or OMCI_RESULT_PARAMETER_ERROR for a Port-ID that no
++ * GEM port of a G-PON can have.
++ */
++static int gem_port_id_check(const struct omci *omci, uint16_t port_id)
++{
++	if (omci->tc_layer != OMCI_TC_LAYER_G984)
++		return OMCI_RESULT_OK;
++	if (port_id < GPON_PORT_ID_MIN || port_id > GPON_PORT_ID_MAX)
++		return OMCI_RESULT_PARAMETER_ERROR;
++	return OMCI_RESULT_OK;
++}
++
++/**
++ * gem_ctp_create - check a new GEM port network CTP
++ * @omci: the core
++ * @inst: the GEM port network CTP
++ * @exec_mask: gets the Port-ID when it is refused
++ *
++ * Return: the result of gem_port_id_check().
++ */
++static int gem_ctp_create(struct omci *omci, struct mib_inst *inst,
++			  uint16_t *exec_mask)
++{
++	int result = gem_port_id_check(omci,
++				       mib_attr_uint(inst, GEM_CTP_PORT_ID));
++
++	if (result)
++		*exec_mask |= ME_ATTR_MASK(GEM_CTP_PORT_ID);
++	return result;
++}
++
++/**
++ * gem_ctp_set_check - check a Set of a GEM port network CTP
++ * @omci: the core
++ * @inst: the GEM port network CTP
++ * @attr_num: the attribute
++ * @value: the new value
++ *
++ * Return: the result of gem_port_id_check() for the Port-ID, OMCI_RESULT_OK for
++ * any other attribute.
++ */
++static int gem_ctp_set_check(struct omci *omci, struct mib_inst *inst,
++			     unsigned int attr_num, const uint8_t *value)
++{
++	if (attr_num == GEM_CTP_PORT_ID)
++		return gem_port_id_check(omci, omci_get_u16(value));
++	return OMCI_RESULT_OK;
++}
++
+ static const struct me_ops gem_ctp_ops = {
+ 	.class_id = ME_CLASS_GEM_CTP,
++	.create = gem_ctp_create,
++	.set_check = gem_ctp_set_check,
+ 	.get_live = gem_ctp_get_live,
+ };
+ 
+@@ -881,6 +946,28 @@ static int qos_fixed_check(struct omci *omci, struct mib_inst *inst,
+ 	return OMCI_RESULT_PARAMETER_ERROR;
+ }
+ 
++/**
++ * alloc_id_check - check an alloc-id against the TC layer of the PON
++ * @omci: the core
++ * @alloc_id: the alloc-id
++ *
++ * The alloc-id of a G-PON has 12 bits, and 254 belongs to the serial number
++ * request (ITU-T G.984.3 Table 5-2). 0x00ff and 0xffff take the alloc-id away
++ * from the T-CONT (ITU-T G.988 clause 9.2.2).
++ *
++ * Return: OMCI_RESULT_OK, or OMCI_RESULT_PARAMETER_ERROR for an alloc-id that
++ * no T-CONT of a G-PON can have.
++ */
++static int alloc_id_check(const struct omci *omci, uint16_t alloc_id)
++{
++	if (omci->tc_layer != OMCI_TC_LAYER_G984 ||
++	    alloc_id == TCONT_ALLOC_UNASSIGNED)
++		return OMCI_RESULT_OK;
++	if (alloc_id == GPON_ALLOC_ID_BROADCAST || alloc_id > GPON_ALLOC_ID_MAX)
++		return OMCI_RESULT_PARAMETER_ERROR;
++	return OMCI_RESULT_OK;
++}
++
+ /**
+  * tcont_set_check - check a Set of a T-CONT
+  * @omci: the core
+@@ -892,15 +979,20 @@ static int qos_fixed_check(struct omci *omci, struct mib_inst *inst,
+  * it (ITU-T G.988 clause 9.2.2).
+  *
+  * Return: OMCI_RESULT_OK, or OMCI_RESULT_PARAMETER_ERROR for a policy the
+- * ONU fixes.
++ * ONU fixes or an alloc-id that alloc_id_check() refuses.
+  */
+ static int tcont_set_check(struct omci *omci, struct mib_inst *inst,
+ 			   unsigned int attr_num, const uint8_t *value)
+ {
+-	if (attr_num == TCONT_POLICY)
++	switch (attr_num) {
++	case TCONT_ALLOC_ID:
++		return alloc_id_check(omci, omci_get_u16(value));
++	case TCONT_POLICY:
+ 		return qos_fixed_check(omci, inst, attr_num, value,
+ 				       QOS_FLEX_TCONT_POLICY);
+-	return OMCI_RESULT_OK;
++	default:
++		return OMCI_RESULT_OK;
++	}
+ }
+ 
+ static const struct me_ops tcont_ops = {
+diff --git a/omcid/test/scripts/gpon-id-range.olt b/omcid/test/scripts/gpon-id-range.olt
+new file mode 100644
+index 0000000..550cd2e
+--- /dev/null
++++ b/omcid/test/scripts/gpon-id-range.olt
+@@ -0,0 +1,48 @@
++# The Port-ID and the alloc-id of a G-PON have 12 bits (ITU-T G.984.3 clause
++# 5.5.5 and Table 5-2). Any other value answers result 3, parameter error,
++# and changes nothing.
++
++# Port-ID in a create
++create 268 1 1000 8000 03 8007 0000 0000 0000 00
++expect result 3
++create 268 1 ffff 8000 03 8007 0000 0000 0000 00
++expect result 3
++create 268 1 0000 8000 03 8007 0000 0000 0000 00
++expect result 3
++get 268 1 0x8000
++expect result 5
++create 268 1 0fff 8000 03 8007 0000 0000 0000 00
++expect result 0
++
++# Port-ID in a Set, alone and with the direction
++set 268 1 0x8000 1000
++expect result 3
++set 268 1 0xa000 100002
++expect result 3
++get 268 1 0xa000
++expect result 0
++expect attr 0fff03
++set 268 1 0x8000 0105
++expect result 0
++get 268 1 0x8000
++expect attr 0105
++
++# alloc-id
++set 262 0x8000 0x8000 0fff
++expect result 0
++set 262 0x8000 0x8000 1000
++expect result 3
++set 262 0x8000 0x8000 fffe
++expect result 3
++set 262 0x8000 0x8000 00fe
++expect result 3
++get 262 0x8000 0x8000
++expect attr 0fff
++
++# the default alloc-id and the two values for no alloc-id
++set 262 0x8000 0x8000 0005
++expect result 0
++set 262 0x8000 0x8000 00ff
++expect result 0
++set 262 0x8000 0x8000 ffff
++expect result 0
+diff --git a/omcid/test/scripts/xgspon-id-range.olt b/omcid/test/scripts/xgspon-id-range.olt
+new file mode 100644
+index 0000000..991c06a
+--- /dev/null
++++ b/omcid/test/scripts/xgspon-id-range.olt
+@@ -0,0 +1,9 @@
++# The 12-bit limit of the Port-ID and of the alloc-id is for a G-PON only.
++create 268 1 1000 8000 03 8007 0000 0000 0000 00
++expect result 0
++set 268 1 0x8000 fffe
++expect result 0
++set 262 0x8000 0x8000 1000
++expect result 0
++get 262 0x8000 0x8000
++expect attr 1000
+diff --git a/omcid/test/test_runtime.c b/omcid/test/test_runtime.c
+index 3a68171..ce922af 100644
+--- a/omcid/test/test_runtime.c
++++ b/omcid/test/test_runtime.c
+@@ -3415,7 +3415,7 @@ static void test_omcc_change_waits(void)
+ 		     PON_DEV_F_OMCC | PON_DEV_F_OMCC_READY);
+ 	t_open_empty();
+ 	commits = onu->apply.stats.commits;
+-	t_olt_send(T_TCI, OMCI_MT_CREATE, ME_CLASS_GEM_CTP, T_EXTRA_ME);
++	t_olt_send(T_TCI, OMCI_MT_CREATE, ME_CLASS_GEM_IWTP, T_EXTRA_ME);
+ 	CHECK(onu->apply.provisioning);
+ 	t_ntf(PON_CMD_EVENT_NTF, PON_EVENT_TYPE_OMCC_DOWN);
+ 	t_ntf(PON_CMD_EVENT_NTF, PON_EVENT_TYPE_OMCC_UP);
+-- 
+2.34.1
+

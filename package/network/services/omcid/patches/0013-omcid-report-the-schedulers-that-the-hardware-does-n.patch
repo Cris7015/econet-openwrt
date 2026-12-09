@@ -1,0 +1,450 @@
+From 9514bc4e7721df7558ec3e36193154674dba4439 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 15:10:44 +0100
+Subject: [PATCH] omcid: report the schedulers that the hardware does not run
+
+omcid turns the priority queues and the traffic schedulers of a T-CONT into
+an ets. The kernel accepts it also when the driver of the PON does not take
+it. The scheduler then runs in software, and omcid showed no difference.
+
+Count these schedulers as schedulers_software in the apply table of the
+status method and log a notice when the count appears or changes. The audit
+method shows offloaded for each T-CONT.
+
+The count is no mismatch: the kernel holds what the MIB asks for, and a run
+cannot change what the driver takes. So it starts no run.
+
+Every scheduler in place counts, also one with a single GEM port: control
+frames take another queue than the data, so more than one band is in use.
+
+Only the periodic audit and the audit method count. The audit at the end of
+a run does not, because the kernel can offload a scheduler later, when the
+T-CONT gets its channel. For the same reason nothing is counted outside O5
+or while the OLT provisions.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/README.md           | 12 ++++++
+ omcid/apply/apply.c       | 77 ++++++++++++++++++++++++++++++++------
+ omcid/apply/apply.h       |  4 ++
+ omcid/status.c            |  3 ++
+ omcid/test/fake_kernel.c  |  7 +++-
+ omcid/test/fake_kernel.h  |  2 +
+ omcid/test/test_apply.c   | 79 +++++++++++++++++++++++++++++++++++++++
+ omcid/test/test_runtime.c | 34 +++++++++++++++++
+ 8 files changed, 204 insertions(+), 14 deletions(-)
+
+diff --git a/omcid/README.md b/omcid/README.md
+index e3615a0..2a2a606 100644
+--- a/omcid/README.md
++++ b/omcid/README.md
+@@ -1004,6 +1004,18 @@ reports, at most 128.
+ `maps_dropped`, `filters_dropped` and `kernel_filters_dropped` are
+ reported and logged, and do not count as a mismatch.
+ 
++The kernel accepts an `ets` that the driver of `pon0` does not take. The
++scheduler then runs in software and orders frames only while they wait in
++the qdiscs of `pon0`. `schedulers_software` in the `apply` table of `status`
++counts these schedulers, and one notice goes to the log when the count
++appears or changes. They are no mismatch, because the kernel holds what the
++MIB asks for, and no run follows. The count comes from the periodic audit,
++every 30 s, and from the `audit` method. It starts at 0 after a MIB reset and
++stands still while the ONU is not in O5 or the OLT still provisions. Every
++scheduler in place counts, also one with a single GEM port, because control
++frames take another queue than the data. `kernel_schedulers` in the reply
++of `audit` shows `offloaded` for each T-CONT.
++
+ omcid logs a request of the OLT that it refuses as a warning, with the
+ result, the message type, the class and the instance, for example
+ `OMCI request refused, instance exists: create MAC bridge port
+diff --git a/omcid/apply/apply.c b/omcid/apply/apply.c
+index 5a59e31..b3a1c9c 100644
+--- a/omcid/apply/apply.c
++++ b/omcid/apply/apply.c
+@@ -1403,6 +1403,15 @@ static const struct oa_qdisc_seen *qdisc_observed(struct oa_tc_observed *tc,
+ 	return NULL;
+ }
+ 
++static const struct oa_qdisc_seen *
++sched_observed(struct oa_tc_observed *tc, const struct model_sched *sched)
++{
++	const struct oa_qdisc_seen *qdisc = qdisc_observed(tc,
++							   sched->tcont_index);
++
++	return qdisc && tc_sched_matches(qdisc, sched) ? qdisc : NULL;
++}
++
+ /**
+  * sched_desired - the desired scheduler of a T-CONT
+  * @desired: the desired state
+@@ -1783,14 +1792,11 @@ static int commit_tc(struct omcid *onu)
+ 	for (i = 0; i < desired->n_scheds; i++) {
+ 		const struct model_sched *sched = &desired->scheds[i];
+ 		uint32_t index = sched->tcont_index;
+-		const struct oa_qdisc_seen *qdisc;
+ 		struct oa_ets ets;
+ 
+ 		if (index >= MODEL_TCONT_MAX)
+ 			continue;
+-		qdisc = qdisc_observed(tc, index);
+-		if (qdisc && tc_sched_matches(qdisc, sched) &&
+-		    !apply->tcont_set_now[index])
++		if (sched_observed(tc, sched) && !apply->tcont_set_now[index])
+ 			continue;
+ 		tcrules_ets(sched, &ets);
+ 		if (oa_tc_ets_replace(&onu->rtnl, ifindex, &ets)) {
+@@ -1829,12 +1835,10 @@ static unsigned int audit_tc(struct omcid *onu)
+ 		mismatches++;
+ 	for (i = 0; i < desired->n_scheds; i++) {
+ 		const struct model_sched *sched = &desired->scheds[i];
+-		const struct oa_qdisc_seen *qdisc;
+ 
+ 		if (sched->tcont_index >= MODEL_TCONT_MAX)
+ 			continue;
+-		qdisc = qdisc_observed(tc, sched->tcont_index);
+-		if (!qdisc || !tc_sched_matches(qdisc, sched))
++		if (!sched_observed(tc, sched))
+ 			mismatches++;
+ 	}
+ 	for (i = 0; i < apply->filters.n; i++) {
+@@ -2077,6 +2081,56 @@ static bool change_waits(const struct apply *apply)
+ 	return apply->provisioning && !apply->settling;
+ }
+ 
++static bool provisioned(const struct omcid *onu)
++{
++	return onu->operational && !onu->apply.settling &&
++	       !change_waits(&onu->apply);
++}
++
++/**
++ * apply_scheds_check - count the schedulers that the hardware does not run
++ * @onu: the daemon, after an apply_audit() that read the kernel
++ *
++ * The kernel accepts a scheduler that the driver does not take and then runs
++ * it in software. Every scheduler that is in place counts. A count that rose
++ * from 0 or changed goes to the log once; a MIB reset starts it at 0 again.
++ * The count stays as it is while the ONU is not operational, the reconciler
++ * settles or the runs wait for the OLT: a T-CONT without a channel has no
++ * hardware to run on.
++ */
++void apply_scheds_check(struct omcid *onu)
++{
++	struct apply *apply = &onu->apply;
++	struct desired *desired = &apply->desired;
++	unsigned int i, count = 0;
++
++	if (!provisioned(onu))
++		return;
++	for (i = 0; i < desired->n_scheds; i++) {
++		const struct oa_qdisc_seen *qdisc =
++			sched_observed(&apply->observed.tc,
++				       &desired->scheds[i]);
++
++		if (qdisc && !qdisc->offloaded)
++			count++;
++	}
++	if (count && count != apply->scheds_software)
++		LOG_N("apply: %u T-CONT schedulers run in software, the hardware did not take them",
++		      count);
++	apply->scheds_software = count;
++}
++
++static void audit_periodic(struct omcid *onu)
++{
++	int mismatches = apply_audit(onu);
++
++	if (mismatches < 0)
++		return;
++	apply_scheds_check(onu);
++	if (mismatches && onu->apply.last_repairable)
++		apply_schedule(onu);
++}
++
+ /**
+  * audit_cb - the periodic audit
+  * @priv: the daemon
+@@ -2089,12 +2143,10 @@ static bool change_waits(const struct apply *apply)
+ static void audit_cb(void *priv)
+ {
+ 	struct omcid *onu = priv;
+-	struct apply *apply = &onu->apply;
+ 
+-	if (onu->operational && !apply->settling && !change_waits(apply) &&
+-	    apply_audit(onu) > 0 && apply->last_repairable)
+-		apply_schedule(onu);
+-	ob_timer_set(apply->audit, APPLY_AUDIT_MS);
++	if (provisioned(onu))
++		audit_periodic(onu);
++	ob_timer_set(onu->apply.audit, APPLY_AUDIT_MS);
+ }
+ 
+ /**
+@@ -2263,6 +2315,7 @@ void apply_arm(struct omcid *onu)
+ 	apply->armed = true;
+ 	apply->settling = true;
+ 	apply->provisioning = false;
++	apply->scheds_software = 0;
+ 	apply->stats.settles++;
+ 	ob_timer_cancel(apply->quiet_timer);
+ 	ob_timer_set(apply->cap_timer, APPLY_SETTLE_MAX_MS);
+diff --git a/omcid/apply/apply.h b/omcid/apply/apply.h
+index d75a85d..7dff0d3 100644
+--- a/omcid/apply/apply.h
++++ b/omcid/apply/apply.h
+@@ -168,6 +168,8 @@ struct apply_limits {
+  * @retry_ms: the delay of the next retry, 0 after a run without failure
+  * @last_mismatches: the mismatches of the last audit
+  * @last_repairable: the mismatches of the last audit that a run can repair
++ * @scheds_software: the schedulers in place that the hardware does not run,
++ *		     as last counted
+  * @run_hash: the FNV-1a hash of the failures of the current run
+  * @last_run_hash: @run_hash of the previous run
+  * @repeats: the runs in a row with the same failures at the longest delay
+@@ -208,6 +210,7 @@ struct apply {
+ 	unsigned int retry_ms;
+ 	unsigned int last_mismatches;
+ 	unsigned int last_repairable;
++	unsigned int scheds_software;
+ 	uint32_t run_hash;
+ 	uint32_t last_run_hash;
+ 	unsigned int repeats;
+@@ -226,5 +229,6 @@ void apply_arm(struct omcid *onu);
+ void apply_activity(struct omcid *onu, bool mib_changed);
+ int apply_run(struct omcid *onu);
+ int apply_audit(struct omcid *onu);
++void apply_scheds_check(struct omcid *onu);
+ 
+ #endif
+diff --git a/omcid/status.c b/omcid/status.c
+index c4d1525..c78e76c 100644
+--- a/omcid/status.c
++++ b/omcid/status.c
+@@ -159,6 +159,7 @@ static void stats_add(struct omcid *onu)
+ 	ob_msg_u64(msg, "settles", onu->apply.stats.settles);
+ 	ob_msg_u64(msg, "audits", onu->apply.stats.audits);
+ 	ob_msg_u32(msg, "mismatches", onu->apply.last_mismatches);
++	ob_msg_u32(msg, "schedulers_software", onu->apply.scheds_software);
+ 	if (onu->apply.last_error[0])
+ 		ob_msg_string(msg, "last_error", onu->apply.last_error);
+ 	ob_msg_table_close(msg, table);
+@@ -539,6 +540,7 @@ static void tc_observed_add(struct oa_tc_observed *tc)
+ 		snprintf(hex, sizeof(hex), "%08x", seen->handle);
+ 		ob_msg_string(msg, "handle", hex);
+ 		ob_msg_u8(msg, "ets", seen->ets);
++		ob_msg_u8(msg, "offloaded", seen->offloaded);
+ 		if (seen->ets) {
+ 			ob_msg_u32(msg, "nbands", seen->nbands);
+ 			ob_msg_u32(msg, "nstrict", seen->nstrict);
+@@ -720,6 +722,7 @@ static int audit_cb(void *priv, const struct ob_req *req, struct ob_msg *reply)
+ 	mismatches = apply_audit(onu);
+ 	if (mismatches < 0)
+ 		return mismatches;
++	apply_scheds_check(onu);
+ 	msg = reply;
+ 	ob_msg_u32(msg, "mismatches", mismatches);
+ 	if (onu->apply.last_error[0])
+diff --git a/omcid/test/fake_kernel.c b/omcid/test/fake_kernel.c
+index 56d039c..c5fa234 100644
+--- a/omcid/test/fake_kernel.c
++++ b/omcid/test/fake_kernel.c
+@@ -1187,7 +1187,8 @@ bool fake_clsact(unsigned int ifindex)
+  * @observed: the state, overwritten
+  *
+  * As the library does, a qdisc at a T-CONT index of OA_QDISC_SEEN_MAX or
+- * above is counted in qdiscs_dropped, not reported.
++ * above is counted in qdiscs_dropped, not reported. The hardware runs every
++ * ets unless fake.ets_refused is set.
+  *
+  * Return: 0, or a planted failure.
+  */
+@@ -1216,7 +1217,9 @@ int oa_tc_observe(struct pon_nl *nl, unsigned int ifindex,
+ 			observed->qdiscs_dropped++;
+ 			continue;
+ 		}
+-		observed->qdiscs[observed->n_qdiscs++] = tc->qdiscs[i];
++		observed->qdiscs[observed->n_qdiscs] = tc->qdiscs[i];
++		observed->qdiscs[observed->n_qdiscs++].offloaded =
++			tc->qdiscs[i].ets && !fake.ets_refused;
+ 	}
+ 	return 0;
+ }
+diff --git a/omcid/test/fake_kernel.h b/omcid/test/fake_kernel.h
+index 0faa66f..c9d467a 100644
+--- a/omcid/test/fake_kernel.h
++++ b/omcid/test/fake_kernel.h
+@@ -123,6 +123,7 @@ struct fake_gem {
+  * @links: the network devices
+  * @next_ifindex: the ifindex of the next network device
+  * @tc: the tc state of the network devices
++ * @ets_refused: the hardware runs no ets; the kernel still accepts it
+  * @n_log: the number of entries in @log
+  * @log: one line for each call that changed the state
+  * @refusals: how many requests the fake refused
+@@ -191,6 +192,7 @@ struct fake_kernel {
+ 	struct oa_link links[FAKE_LINKS];
+ 	unsigned int next_ifindex;
+ 	struct fake_tc tc[FAKE_LINKS];
++	bool ets_refused;
+ 	unsigned int n_log;
+ 	char log[FAKE_LOG][FAKE_LOG_LEN];
+ 	unsigned int refusals;
+diff --git a/omcid/test/test_apply.c b/omcid/test/test_apply.c
+index 32267bd..5a6f83c 100644
+--- a/omcid/test/test_apply.c
++++ b/omcid/test/test_apply.c
+@@ -1413,6 +1413,83 @@ static void test_sched_weighted(void)
+ 	mib_clear(fx_mib);
+ }
+ 
++static void test_sched_software(void)
++{
++	unsigned int notices;
++	uint64_t commits;
++
++	setup();
++	mib_fill(SCHED_POLICY_WRR);
++	CHECK_EQ(apply_run(&onu), 0);
++	notices = fake_backend.logs[LOG_NOTICE];
++	commits = onu.apply.stats.commits;
++	fake_timer_fire(onu.apply.audit);
++	CHECK_EQ(onu.apply.scheds_software, 0);
++	CHECK_EQ(fake_backend.logs[LOG_NOTICE], notices);
++
++	fake.ets_refused = true;
++	fake_timer_fire(onu.apply.audit);
++	CHECK_EQ(onu.apply.scheds_software, 1);
++	CHECK_EQ(onu.apply.last_mismatches, 0);
++	CHECK_EQ(fake_backend.logs[LOG_NOTICE], notices + 1);
++	CHECK(!fake_timer_armed(onu.apply.run));
++	CHECK(fake_timer_armed(onu.apply.audit));
++	CHECK_EQ(fake_log_count("ets"), 1);
++
++	fake_timer_fire(onu.apply.audit);
++	CHECK_EQ(onu.apply.scheds_software, 1);
++	CHECK_EQ(fake_backend.logs[LOG_NOTICE], notices + 1);
++	CHECK_EQ(onu.apply.stats.commits, commits);
++
++	fake.ets_refused = false;
++	fake_timer_fire(onu.apply.audit);
++	CHECK_EQ(onu.apply.scheds_software, 0);
++	CHECK_EQ(fake_backend.logs[LOG_NOTICE], notices + 1);
++	mib_clear(fx_mib);
++}
++
++static void test_sched_software_waits(void)
++{
++	unsigned int notices;
++
++	setup();
++	fake.ets_refused = true;
++	mib_fill(SCHED_POLICY_STRICT);
++	CHECK_EQ(apply_run(&onu), 0);
++	CHECK_EQ(onu.apply.scheds_software, 0);
++
++	onu.operational = false;
++	notices = fake_backend.logs[LOG_NOTICE];
++	CHECK_EQ(apply_audit(&onu), 0);
++	apply_scheds_check(&onu);
++	CHECK_EQ(onu.apply.scheds_software, 0);
++	onu.operational = true;
++	apply_activity(&onu, true);
++	apply_scheds_check(&onu);
++	CHECK_EQ(onu.apply.scheds_software, 0);
++	CHECK_EQ(fake_backend.logs[LOG_NOTICE], notices);
++
++	fake_timer_fire(onu.apply.quiet_timer);
++	fake.fail_next[FAKE_OP_TC_OBSERVE] = -EIO;
++	fake_timer_fire(onu.apply.audit);
++	CHECK_EQ(onu.apply.scheds_software, 0);
++	fake_timer_fire(onu.apply.audit);
++	CHECK_EQ(onu.apply.scheds_software, 1);
++	CHECK_EQ(fake_backend.logs[LOG_NOTICE], notices + 1);
++
++	apply_arm(&onu);
++	CHECK_EQ(onu.apply.scheds_software, 0);
++	CHECK_EQ(apply_audit(&onu), 0);
++	apply_scheds_check(&onu);
++	CHECK_EQ(onu.apply.scheds_software, 0);
++	fake_timer_fire(onu.apply.cap_timer);
++	notices = fake_backend.logs[LOG_NOTICE];
++	fake_timer_fire(onu.apply.audit);
++	CHECK_EQ(onu.apply.scheds_software, 1);
++	CHECK_EQ(fake_backend.logs[LOG_NOTICE], notices + 1);
++	mib_clear(fx_mib);
++}
++
+ /**
+  * test_uni_mapper - an 802.1p mapper on a UNI reaches the kernel
+  *
+@@ -1534,6 +1611,8 @@ int main(void)
+ 	test_links_mine();
+ 	test_limits_devices();
+ 	test_sched_weighted();
++	test_sched_software();
++	test_sched_software_waits();
+ 	test_uni_mapper();
+ 	return test_report("test-apply");
+ }
+diff --git a/omcid/test/test_runtime.c b/omcid/test/test_runtime.c
+index e8b8f0f..7e25462 100644
+--- a/omcid/test/test_runtime.c
++++ b/omcid/test/test_runtime.c
+@@ -31,6 +31,8 @@
+ #define T_IPHOST_ME		1
+ #define T_ADDRESS		0xc0a80702
+ #define T_EXTRA_ME		0x77
++#define T_TCONT_ME		0x8000
++#define T_ALLOC_ID		261
+ 
+ static struct omcid *onu = &omcid;
+ 
+@@ -822,6 +824,37 @@ static void t_gtc_sample(uint64_t frames, uint64_t errors)
+ 	omcid_pm_sample(&onu->omci, false);
+ }
+ 
++static void t_scheds_software(uint64_t offloaded, uint64_t software)
++{
++	const struct fake_field *field;
++	struct ob_msg reply;
++
++	CHECK_EQ(fake_method_call("audit", NULL, &reply), 0);
++	field = fake_msg_find(&reply, "mismatches");
++	CHECK(field && !field->value);
++	field = fake_msg_find(&reply, "offloaded");
++	CHECK(field && field->value == offloaded);
++	CHECK_EQ(fake_method_call("status", NULL, &reply), 0);
++	field = fake_msg_find(&reply, "schedulers_software");
++	CHECK(field && field->value == software);
++}
++
++static void test_scheds_software_status(void)
++{
++	struct mib_inst *tcont;
++
++	t_start(PON_PLOAM_STATE_O5);
++	tcont = mib_inst_find(&onu->omci.mib, ME_CLASS_TCONT, T_TCONT_ME);
++	CHECK(tcont);
++	mib_attr_uint_set(tcont, 1, T_ALLOC_ID);
++	fake_timer_fire(onu->apply.run);
++	t_scheds_software(1, 0);
++	fake.ets_refused = true;
++	t_scheds_software(0, 1);
++	CHECK(!fake_timer_armed(onu->apply.run));
++	t_stop();
++}
++
+ static void test_bit_errors_status(void)
+ {
+ 	t_start(PON_PLOAM_STATE_O5);
+@@ -1326,6 +1359,7 @@ int main(void)
+ 	test_session_crash_loop();
+ 	test_session_no_record();
+ 	test_bit_errors_status();
++	test_scheds_software_status();
+ 	test_gem_encrypted();
+ 	test_omcc_gpon();
+ 	test_omcc_reopen();
+-- 
+2.34.1
+

@@ -1,0 +1,455 @@
+From 4da972321410c8d664f9c0f60f185721ca199c27 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 14:13:10 +0100
+Subject: [PATCH] omcid: report the encryption state that the kernel has
+
+The encryption state of a GEM port network CTP followed its key ring. On
+G-PON that is a guess: ITU-T G.988 clause 9.2.3 defines the key ring in
+G.987 systems only, and the OLT turns the encryption on and off with the
+Encrypted_Port-ID PLOAM message.
+
+The pon family now reports whether the MAC decrypts a GEM port. Take the
+state from there at each read. If the kernel does not report it, the key
+ring decides as before.
+
+This needs a libpon that decodes the attribute.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/README.md                              | 26 +++++++----
+ omcid/apply/pon.c                            | 17 +++++++
+ omcid/apply/pon.h                            |  1 +
+ omcid/me/hooks.c                             | 36 ++++++++++-----
+ omcid/test/fake_kernel.c                     | 47 ++++++++++++++++----
+ omcid/test/fake_kernel.h                     |  4 ++
+ omcid/test/olt_sim.c                         | 38 ++++++++++++++++
+ omcid/test/scripts/gem-encryption-kernel.olt | 34 ++++++++++++++
+ omcid/test/scripts/gpon-gem-encryption.olt   | 17 +++++++
+ omcid/test/test_runtime.c                    | 22 +++++++++
+ 10 files changed, 215 insertions(+), 27 deletions(-)
+ create mode 100644 omcid/test/scripts/gem-encryption-kernel.olt
+ create mode 100644 omcid/test/scripts/gpon-gem-encryption.olt
+
+diff --git a/omcid/README.md b/omcid/README.md
+index 1cf098c..074f631 100644
+--- a/omcid/README.md
++++ b/omcid/README.md
+@@ -490,12 +490,19 @@ that assignment. The first PDU of the OLT proves it, so omcid keeps its
+ alarms and attribute value changes queued until then. The reconciler runs
+ from O5 on in every mode.
+ 
+-The encryption state of a GEM port network CTP (attribute 8) follows the
+-key ring (attribute 10) in every mode. A G.984 OLT turns the encryption of
+-a port on with the Encrypted_Port-ID PLOAM message, which the MAC driver
+-handles. The `pon` family reports no encryption state of a GEM port, so
+-attribute 8 reads 0, its default in ITU-T G.988 clause 9.2.3, while the OLT
+-leaves the key ring at 0.
++The encryption state of a GEM port network CTP (attribute 8) is what the
++`pon` family reports with `encrypted` of `gem-get`. An encrypted port reads
++the security mode of the ONU2-G, any other port reads 0. omcid asks the
++kernel at each Get and MIB upload of the attribute. A G.984 OLT turns the
++encryption on and off with the Encrypted_Port-ID PLOAM message, which the MAC
++driver handles.
++
++If the driver does not report the state, or the kernel does not have the port,
++the attribute follows the key ring (attribute 10). On G-PON that is a guess,
++because ITU-T G.988 clause 9.2.3 defines the key ring in G.987 systems only.
++
++Clause 9.2.3 defines no attribute value change for this attribute, so omcid
++sends none.
+ 
+ ITU-T G.988 clause 9.2.3 defines the key ring in G.987 systems only. The
+ MIB of a G-PON ONU keeps the value an OLT writes. The GEM port of the
+@@ -1054,8 +1061,8 @@ of a network device, which the class hooks read, with its own.
+ against a real ONU instead: the PDUs go to the control socket of
+ `pon-olt` (`../olt/`), the OLT of the simulated PON `pon_hwsim`, and the
+ answers come back from its events. A request waits up to `-T`
+-milliseconds (2000) for its response. `optics`, `link`, `alloc` and
+-`download` fake the host build and are refused over the wire; `olt
++milliseconds (2000) for its response. `optics`, `encrypted`, `link`,
++`alloc` and `download` fake the host build and are refused over the wire; `olt
+ COMMAND` and `expect onu STEP` exist over the wire only. `-r` sends a MIB
+ reset before the script, since a real ONU keeps its MIB between scripts.
+ The pon_hwsim suite of `../olt/test/` runs the scripts this way.
+@@ -1079,6 +1086,9 @@ hooks. A script has these lines:
+   the transmit and the received power in microwatts. A `-` is a value
+   that the module cannot read. `optics off` makes the read fail, which is
+   also the state at the start.
++- `encrypted GEM 0` and `encrypted GEM 1` set what the kernel reports for
++  the encryption state of one GEM port. `encrypted off` makes it report
++  none, which is also the state at the start.
+ - `link PORT up [IND]` and `link PORT down` report the carrier of a
+   subscriber port, from 1, with the configuration indication of PPTP
+   Ethernet UNI attribute 7.
+diff --git a/omcid/apply/pon.c b/omcid/apply/pon.c
+index afee5e6..4947a4e 100644
+--- a/omcid/apply/pon.c
++++ b/omcid/apply/pon.c
+@@ -380,6 +380,23 @@ static const struct pon_notify_ops notify_ops = {
+ 	.gem_map = ntf_gem_map,
+ };
+ 
++/**
++ * omcid_pon_gem_encrypted - whether the MAC decrypts a GEM port now
++ * @pon: the client
++ * @gem_id: the GEM port
++ *
++ * Return: 1 or 0 as the kernel reports it, or -1 when the kernel does not
++ * have the port or does not report the state.
++ */
++int omcid_pon_gem_encrypted(struct omcid_pon *pon, uint32_t gem_id)
++{
++	struct pon_gem gem;
++
++	if (pon_gem_get(&pon->lib, pon->caps.dev_id, gem_id, &gem))
++		return -1;
++	return gem.encrypted;
++}
++
+ /**
+  * omcid_pon_events_read - read the notifications of the pon family
+  * @pon: the client
+diff --git a/omcid/apply/pon.h b/omcid/apply/pon.h
+index 349d5f3..6cd924c 100644
+--- a/omcid/apply/pon.h
++++ b/omcid/apply/pon.h
+@@ -100,6 +100,7 @@ int omcid_pon_open(struct omcid_pon *pon, const struct omcid_pon_ops *ops,
+ 		   void *priv);
+ void omcid_pon_close(struct omcid_pon *pon);
+ int omcid_pon_dev_refresh(struct omcid_pon *pon);
++int omcid_pon_gem_encrypted(struct omcid_pon *pon, uint32_t gem_id);
+ void omcid_pon_events_read(struct omcid_pon *pon, bool failed);
+ 
+ #endif
+diff --git a/omcid/me/hooks.c b/omcid/me/hooks.c
+index 2d76679..d14cfb7 100644
+--- a/omcid/me/hooks.c
++++ b/omcid/me/hooks.c
+@@ -32,6 +32,7 @@
+ #define QUEUE_PORT_PRIORITY		2
+ #define QUEUE_PRIORITY_LEN		2
+ 
++#define GEM_CTP_PORT_ID			1
+ #define GEM_CTP_ENCRYPTION_STATE	8
+ #define GEM_CTP_KEY_RING		10
+ #define GEM_CTP_UNENCRYPTED		0
+@@ -518,31 +519,46 @@ static const struct me_ops onu2_g_ops = {
+ 	.pre_set = onu2_g_pre_set,
+ };
+ 
++static bool gem_ctp_encrypted(struct omci *omci, struct mib_inst *inst)
++{
++	struct omcid *onu = omci->priv;
++	int encrypted = omcid_pon_gem_encrypted(&onu->pon,
++						mib_attr_uint(inst,
++							      GEM_CTP_PORT_ID));
++
++	if (encrypted >= 0)
++		return encrypted;
++	switch (mib_attr_uint(inst, GEM_CTP_KEY_RING)) {
++	case PON_GEM_KEY_RING_UNICAST:
++	case PON_GEM_KEY_RING_BROADCAST:
++	case PON_GEM_KEY_RING_UNICAST_DOWNSTREAM:
++		return true;
++	default:
++		return false;
++	}
++}
++
+ /**
+  * gem_ctp_get_live - fill the encryption state of a GEM port network CTP
+  * @omci: the core
+  * @inst: the GEM port network CTP
+  * @mask: the attributes about to be read
+  *
++ * An encrypted port reads the security mode of the ONU2-G. The kernel knows
++ * whether a port is encrypted. Without its answer the key ring decides.
++ *
+  * Return: 0, every attribute is filled.
+  */
+ static uint16_t gem_ctp_get_live(struct omci *omci, struct mib_inst *inst,
+ 				 uint16_t mask)
+ {
+-	struct mib_inst *onu2;
++	struct mib_inst *onu2 = mib_inst_find(&omci->mib, ME_CLASS_ONU2_G, 0);
+ 	uint8_t state = GEM_CTP_UNENCRYPTED;
+ 
+ 	if (!(mask & ME_ATTR_MASK(GEM_CTP_ENCRYPTION_STATE)))
+ 		return 0;
+-	switch (mib_attr_uint(inst, GEM_CTP_KEY_RING)) {
+-	case PON_GEM_KEY_RING_UNICAST:
+-	case PON_GEM_KEY_RING_BROADCAST:
+-	case PON_GEM_KEY_RING_UNICAST_DOWNSTREAM:
+-		onu2 = mib_inst_find(&omci->mib, ME_CLASS_ONU2_G, 0);
+-		if (onu2)
+-			state = mib_attr_uint(onu2, ONU2_G_SECURITY_MODE);
+-		break;
+-	}
++	if (onu2 && gem_ctp_encrypted(omci, inst))
++		state = mib_attr_uint(onu2, ONU2_G_SECURITY_MODE);
+ 	mib_attr_uint_set(inst, GEM_CTP_ENCRYPTION_STATE, state);
+ 	return 0;
+ }
+diff --git a/omcid/test/fake_kernel.c b/omcid/test/fake_kernel.c
+index 31c7302..56d039c 100644
+--- a/omcid/test/fake_kernel.c
++++ b/omcid/test/fake_kernel.c
+@@ -518,6 +518,43 @@ int pon_tcont_dump(struct pon *pon, uint32_t dev_id, pon_tcont_cb cb,
+ 	return 0;
+ }
+ 
++static struct pon_gem gem_report(uint32_t dev_id, const struct fake_gem *entry)
++{
++	return (struct pon_gem){
++		.dev_id = dev_id,
++		.id = entry->id,
++		.dir = entry->dir,
++		.tcont_index = entry->tcont_index,
++		.key_ring = entry->key_ring,
++		.queue = entry->queue,
++		.no_offload = entry->no_offload,
++		.encrypted = fake.gem_encrypted_set ? fake.gem_encrypted : -1,
++	};
++}
++
++/**
++ * pon_gem_get - report one GEM port
++ * @pon: the client
++ * @dev_id: the device
++ * @id: the GEM port
++ * @out: the port, written when it is there
++ *
++ * Return: 0, or -ENOENT without such a port.
++ */
++int pon_gem_get(struct pon *pon, uint32_t dev_id, uint32_t id,
++		struct pon_gem *out)
++{
++	unsigned int i;
++
++	for (i = 0; i < fake.n_gems; i++) {
++		if (fake.gems[i].id != id)
++			continue;
++		*out = gem_report(dev_id, &fake.gems[i]);
++		return 0;
++	}
++	return -ENOENT;
++}
++
+ /**
+  * pon_gem_dump - report the GEM ports
+  * @pon: the client
+@@ -535,15 +572,7 @@ int pon_gem_dump(struct pon *pon, uint32_t dev_id, pon_gem_cb cb, void *arg)
+ 	if (err)
+ 		return err;
+ 	for (i = 0; i < fake.n_gems; i++) {
+-		struct pon_gem gem = {
+-			.dev_id = dev_id,
+-			.id = fake.gems[i].id,
+-			.dir = fake.gems[i].dir,
+-			.tcont_index = fake.gems[i].tcont_index,
+-			.key_ring = fake.gems[i].key_ring,
+-			.queue = fake.gems[i].queue,
+-			.no_offload = fake.gems[i].no_offload,
+-		};
++		struct pon_gem gem = gem_report(dev_id, &fake.gems[i]);
+ 
+ 		cb(arg, &gem);
+ 	}
+diff --git a/omcid/test/fake_kernel.h b/omcid/test/fake_kernel.h
+index bd32c44..0faa66f 100644
+--- a/omcid/test/fake_kernel.h
++++ b/omcid/test/fake_kernel.h
+@@ -115,6 +115,8 @@ struct fake_gem {
+  * @tcont_alloc: the alloc-id of each T-CONT
+  * @n_gems: the number of entries in @gems
+  * @gems: the GEM ports
++ * @gem_encrypted_set: the kernel reports the encryption state of a GEM port
++ * @gem_encrypted: the encryption state of every GEM port
+  * @n_maps: the number of entries in @maps
+  * @maps: the rules of the 802.1p mappers
+  * @n_links: the number of entries in @links
+@@ -181,6 +183,8 @@ struct fake_kernel {
+ 	uint32_t tcont_alloc[FAKE_TCONTS];
+ 	unsigned int n_gems;
+ 	struct fake_gem gems[FAKE_GEMS];
++	bool gem_encrypted_set;
++	bool gem_encrypted;
+ 	unsigned int n_maps;
+ 	struct pon_gem_map maps[FAKE_MAPS];
+ 	unsigned int n_links;
+diff --git a/omcid/test/olt_sim.c b/omcid/test/olt_sim.c
+index 0f3e292..f23bf05 100644
+--- a/omcid/test/olt_sim.c
++++ b/omcid/test/olt_sim.c
+@@ -98,6 +98,9 @@ struct sim {
+ 	unsigned int factory_resets;
+ 	unsigned int alloc_fail;
+ 	struct optics optics;
++	uint32_t gem_id;
++	bool gem_encrypted;
++	bool gem_encrypted_set;
+ 	bool (*tx_refuse)(void);
+ 	const char *script;
+ 	struct sim_pdu *last_slot;
+@@ -141,6 +144,20 @@ int omcid_pon_dev_refresh(struct omcid_pon *pon)
+ 	return 0;
+ }
+ 
++/**
++ * omcid_pon_gem_encrypted - the encryption state the script gave a GEM port
++ * @pon: the PON state, ignored
++ * @gem_id: the GEM port
++ *
++ * Return: 0 or 1 for the port of the encrypted command, else -1.
++ */
++int omcid_pon_gem_encrypted(struct omcid_pon *pon, uint32_t gem_id)
++{
++	if (!sim.gem_encrypted_set || sim.gem_id != gem_id)
++		return -1;
++	return sim.gem_encrypted;
++}
++
+ /**
+  * omcid_netdev_mac_read - the hardware address of a network device
+  * @dev: the device name
+@@ -1064,6 +1081,25 @@ static void cmd_optics(const char *arg)
+ 	optics->valid = true;
+ }
+ 
++static void cmd_encrypted(const char *arg)
++{
++	unsigned int state;
++
++	if (wire_mode()) {
++		mismatch("encrypted is not a wire mode command");
++		return;
++	}
++	sim.gem_encrypted_set = false;
++	if (!strcmp(arg, "off"))
++		return;
++	if (sscanf(arg, "%u %u", &sim.gem_id, &state) != 2 || state > 1) {
++		mismatch("expected: encrypted off or encrypted GEM 0|1");
++		return;
++	}
++	sim.gem_encrypted = state;
++	sim.gem_encrypted_set = true;
++}
++
+ /**
+  * cmd_link - report the link state of a subscriber port
+  * @arg: the port from 1, then "down", or "up" with the configuration
+@@ -1534,6 +1570,8 @@ static void line_run(char *line)
+ 		cmd_session();
+ 	else if (!strcmp(line, "optics"))
+ 		cmd_optics(arg);
++	else if (!strcmp(line, "encrypted"))
++		cmd_encrypted(arg);
+ 	else if (!strcmp(line, "link"))
+ 		cmd_link(arg);
+ 	else if (!strcmp(line, "alloc"))
+diff --git a/omcid/test/scripts/gem-encryption-kernel.olt b/omcid/test/scripts/gem-encryption-kernel.olt
+new file mode 100644
+index 0000000..ca8851f
+--- /dev/null
++++ b/omcid/test/scripts/gem-encryption-kernel.olt
+@@ -0,0 +1,34 @@
++# The encryption state of a GEM port network CTP (attribute 8, mask 0x0100)
++# is what the kernel reports for its port, whatever the key ring says.
++
++# CTP 1: port 2306, key ring 1
++create 268 1 0902 8001 03 8000 0000 0000 0000 01
++expect result 0
++encrypted 2306 0
++get 268 1 0x0100
++expect result 0
++expect attr 00
++encrypted 2306 1
++get 268 1 0x0100
++expect result 0
++expect attr 01
++
++# CTP 2: port 2307, key ring 0; the kernel reports another port only
++create 268 2 0903 8001 03 8000 0000 0000 0000 00
++expect result 0
++get 268 2 0x0100
++expect result 0
++expect attr 00
++encrypted 2307 1
++get 268 2 0x0100
++expect result 0
++expect attr 01
++
++# a kernel that reports no state: the key ring decides
++encrypted off
++get 268 1 0x0100
++expect result 0
++expect attr 01
++get 268 2 0x0100
++expect result 0
++expect attr 00
+diff --git a/omcid/test/scripts/gpon-gem-encryption.olt b/omcid/test/scripts/gpon-gem-encryption.olt
+new file mode 100644
+index 0000000..bba6ce6
+--- /dev/null
++++ b/omcid/test/scripts/gpon-gem-encryption.olt
+@@ -0,0 +1,17 @@
++# The encryption state of a GEM port network CTP on a G-PON ONU. The OLT
++# turns the encryption of the port on by PLOAM, whatever the key ring says.
++
++create 268 1 0105 8000 03 8007 0000 0000 0000 03
++expect result 0
++# the kernel reports no state: the key ring decides
++get 268 1 0x0140
++expect result 0
++expect attr 0103
++encrypted 261 1
++get 268 1 0x0140
++expect result 0
++expect attr 0103
++encrypted 261 0
++get 268 1 0x0140
++expect result 0
++expect attr 0003
+diff --git a/omcid/test/test_runtime.c b/omcid/test/test_runtime.c
+index f5a6b04..adea23f 100644
+--- a/omcid/test/test_runtime.c
++++ b/omcid/test/test_runtime.c
+@@ -795,6 +795,27 @@ static void test_session_no_record(void)
+ 	rmdir(OMCID_SESSION_RECORD);
+ }
+ 
++static void test_gem_encrypted(void)
++{
++	struct pon_gem gem = {
++		.id = 261,
++		.dir = PON_GEM_DIR_DOWNSTREAM,
++		.tcont_index = -1,
++	};
++
++	t_start(PON_PLOAM_STATE_O5);
++	fake.gem_encrypted_set = true;
++	fake.gem_encrypted = true;
++	CHECK_EQ(omcid_pon_gem_encrypted(&onu->pon, 261), -1);
++	CHECK_EQ(pon_gem_new(&onu->pon.lib, &gem), 0);
++	CHECK_EQ(omcid_pon_gem_encrypted(&onu->pon, 261), 1);
++	fake.gem_encrypted = false;
++	CHECK_EQ(omcid_pon_gem_encrypted(&onu->pon, 261), 0);
++	fake.gem_encrypted_set = false;
++	CHECK_EQ(omcid_pon_gem_encrypted(&onu->pon, 261), -1);
++	t_stop();
++}
++
+ static void test_omcc_gpon(void)
+ {
+ 	struct mib_inst *ani;
+@@ -1246,6 +1267,7 @@ int main(void)
+ 	test_session_disabled();
+ 	test_session_crash_loop();
+ 	test_session_no_record();
++	test_gem_encrypted();
+ 	test_omcc_gpon();
+ 	test_omcc_reopen();
+ 	test_resync_devices();
+-- 
+2.34.1
+

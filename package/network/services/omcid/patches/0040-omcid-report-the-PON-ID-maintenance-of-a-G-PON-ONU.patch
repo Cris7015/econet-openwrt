@@ -1,0 +1,116 @@
+From 271e37827a5e0af630123ff1f0298f0aeb2ba3e5 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 15:01:22 +0100
+Subject: [PATCH] omcid: report the PON-ID maintenance of a G-PON ONU
+
+ITU-T G.988 clause 9.1.1 lets the OLT read which optional parts of
+G.984.3 the ONU supports. The PON core and the G-PON driver know the
+PON-ID message of Annex C, but the attribute read 0.
+
+Set bit 1 of the extended TC-layer options in G-PON mode. Bit 2 stays 0,
+because the driver has no Swift_POPUP and no Ranging_Adjustment message.
+The other modes keep 0: the attribute is for G.984 systems only.
+
+The olt-sim script read attribute 12 in place of 13. It now reads 13.
+---
+ omcid/seed.c                    |  7 ++++++-
+ omcid/test/scripts/gpon-mib.olt |  6 +++---
+ omcid/test/test_core.c          | 12 +++++++++++-
+ 3 files changed, 20 insertions(+), 5 deletions(-)
+
+diff --git a/omcid/seed.c b/omcid/seed.c
+index c7c98c4..15684db 100644
+--- a/omcid/seed.c
++++ b/omcid/seed.c
+@@ -11,6 +11,8 @@
+ #define SEED_ANI_G_OPTICAL_LEVEL	10
+ #define SEED_ANI_G_TRANSMIT_LEVEL	14
+ #define SEED_LEVEL_UNREAD		0x8000
++#define SEED_ONU_G_TC_OPTIONS		13
++#define TC_OPTION_PON_ID		0x0001
+ #define ME_VENDOR_LOW_FIRST	240
+ #define ME_VENDOR_LOW_LAST	255
+ #define ME_VENDOR_MID_FIRST	350
+@@ -484,7 +486,8 @@ static uint32_t gem_ports_max(const struct seed_caps *caps)
+  * 0x8001, T-CONTs 0x80BB, upstream queues 0x8000 onwards, downstream
+  * queues per port from 0. The mode of the PON device sets the TC layer of
+  * the core: a G-PON device runs over ITU-T G.984.3 and its MIB leaves out
+- * the classes of the other TC layers (omci_class_served()).
++ * the classes of the other TC layers (omci_class_served()). Its ONU-G reports
++ * the PON-ID maintenance of G.984.3 Annex C (clause 9.1.1).
+  */
+ void seed_mib(struct omci *omci, const struct omcid_config *cfg,
+ 	      const struct seed_caps *caps)
+@@ -508,6 +511,8 @@ void seed_mib(struct omci *omci, const struct omcid_config *cfg,
+ 	attr_text(inst, 10, cfg->loid);
+ 	attr_text(inst, 11, cfg->loid_password);
+ 	attr_uint(inst, 12, 0);
++	if (omci->tc_layer == OMCI_TC_LAYER_G984)
++		attr_uint(inst, SEED_ONU_G_TC_OPTIONS, TC_OPTION_PON_ID);
+ 
+ 	inst = seed_inst(omci, ME_CLASS_ONU2_G, 0);
+ 	attr_text(inst, 1, cfg->equipment_id);
+diff --git a/omcid/test/scripts/gpon-mib.olt b/omcid/test/scripts/gpon-mib.olt
+index 780f0fc..77abed9 100644
+--- a/omcid/test/scripts/gpon-mib.olt
++++ b/omcid/test/scripts/gpon-mib.olt
+@@ -14,10 +14,10 @@ expect attr a4
+ get 257 0 0x0080
+ expect result 0
+ expect attr 0080
+-# ONU-G: no extended TC-layer option of ITU-T G.984.3
+-get 256 0 0x0010
++# ONU-G: the PON-ID maintenance of ITU-T G.984.3 Annex C, not Annex D
++get 256 0 0x0008
+ expect result 0
+-expect attr 0000
++expect attr 0001
+ # circuit pack of the PON slot: type 248, GPON
+ get 6 0x0180 0x8000
+ expect result 0
+diff --git a/omcid/test/test_core.c b/omcid/test/test_core.c
+index 690742a..e9d9616 100644
+--- a/omcid/test/test_core.c
++++ b/omcid/test/test_core.c
+@@ -4438,13 +4438,21 @@ static bool t_type_listed(struct omci *seeded, uint16_t class_id)
+ 	return inst && mib_row_find(inst, 1, id, sizeof(id));
+ }
+ 
++static uint64_t t_onu_g_tc_options(struct omci *omci)
++{
++	struct mib_inst *onu_g = mib_inst_find(&omci->mib, ME_CLASS_ONU_G, 0);
++
++	return onu_g ? mib_attr_uint(onu_g, 13) : UINT64_MAX;
++}
++
+ /**
+  * test_seed_tc_layer - the classes of the MIB follow the TC layer
+  *
+  * A G-PON device runs over ITU-T G.984.3: the enhanced security control,
+  * the three PM classes of the XG-PON TC layer and the enhanced FEC PM are
+  * neither seeded, nor listed in the ME type table, nor served. The PON
+- * circuit pack names the mode. Every other mode keeps them.
++ * circuit pack names the mode, and the ONU-G reports the PON-ID maintenance.
++ * Every other mode keeps them and reports no TC-layer option.
+  */
+ static void test_seed_tc_layer(void)
+ {
+@@ -4460,6 +4468,7 @@ static void test_seed_tc_layer(void)
+ 	memset(&seed_cfg, 0, sizeof(seed_cfg));
+ 	CHECK_EQ(omci_init(&seeded, &seed_ops, &mock), 0);
+ 	CHECK_EQ(seeded.tc_layer, OMCI_TC_LAYER_G987);
++	CHECK_EQ(t_onu_g_tc_options(&seeded), 0);
+ 	CHECK(mib_inst_find(&seeded.mib, ME_CLASS_ENHANCED_SECURITY, 0));
+ 	for (i = 0; i < ARRAY_SIZE(g987); i++) {
+ 		CHECK(t_type_listed(&seeded, g987[i]));
+@@ -4470,6 +4479,7 @@ static void test_seed_tc_layer(void)
+ 
+ 	CHECK_EQ(omci_init(&seeded, &seed_gpon_ops, &mock), 0);
+ 	CHECK_EQ(seeded.tc_layer, OMCI_TC_LAYER_G984);
++	CHECK_EQ(t_onu_g_tc_options(&seeded), 0x0001);
+ 	CHECK(!mib_inst_find(&seeded.mib, ME_CLASS_ENHANCED_SECURITY, 0));
+ 	for (i = 0; i < ARRAY_SIZE(g987); i++) {
+ 		CHECK(!t_type_listed(&seeded, g987[i]));
+-- 
+2.34.1
+

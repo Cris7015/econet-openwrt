@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 17:44:06 +0100
+Subject: [PATCH] omcid: keep the flows of a port with a VLAN filter list off
+ the offload
+
+tc applies the VLAN tagging filter (ME 84, ITU-T G.988 clause 9.3.11).
+The first frames of a flow pass it, a flow in the forwarding engine does
+not. So a flow that the engine holds goes on after the OLT takes its VLAN
+off the list.
+
+Mark the GEM ports of a bridge port whose filter has a list. A list on
+the VEIP port marks every GEM port of a steering rule. The mark follows
+the presence of the list: a change of its entries does not create a GEM
+port again.
+
+A filter without a list, as the lab OLT creates it (forward operation 1),
+gives no mark.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/model/model.c     | 14 ++++++++++----
+ omcid/test/test_model.c | 34 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 44 insertions(+), 4 deletions(-)
+
+diff --git a/omcid/model/model.c b/omcid/model/model.c
+index f0f0f05..d3d8caa 100644
+--- a/omcid/model/model.c
++++ b/omcid/model/model.c
+@@ -2649,9 +2649,14 @@ static bool veip_ports_steered(const struct desired *desired)
+  * same holds for the GEM ports of an 802.1p mapper on an SFU bridge, whose
+  * frames tc steers by P-bit. It holds for the GEM ports of a bridge port
+  * whose MAC filters (ITU-T G.988 clauses 9.3.6 and 9.3.7) discard frames
+- * too. The operations of the VEIP service and the MAC filters of the VEIP
+- * port are compiled onto the data interface, so they apply to every GEM
+- * port a steering rule can send a frame to.
++ * and of one whose VLAN tagging filter (clause 9.3.11) has a list too. The
++ * operations of the VEIP service and the filters of the VEIP port are
++ * compiled onto the data interface, so they apply to every GEM port a
++ * steering rule can send a frame to.
++ *
++ * A VLAN tagging filter without a list does not count: it decides on the
++ * presence of a tag alone, and a flow it discards never gets as far as the
++ * offload.
+  *
+  * A traffic descriptor does not count. Rate limiting an offloaded flow is
+  * unsolved; the user decided on 2026-09-25 to let such a flow escape the
+@@ -2669,7 +2674,8 @@ static void offload_mark(struct desired *desired)
+ 			const struct model_bridge_port *port = &br->ports[j];
+ 			bool steered = br->sfu && port->kind == PORT_MAPPER;
+ 			bool filtered = port->mac.n_entries ||
+-					port->mac.preassign;
++					port->mac.preassign ||
++					port->filter.n_entries;
+ 
+ 			veip_filtered |= filtered && port->kind == PORT_VEIP;
+ 			if (!port->vlan.present && !steered && !filtered)
+diff --git a/omcid/test/test_model.c b/omcid/test/test_model.c
+index 67a0c9f..745ac3f 100644
+--- a/omcid/test/test_model.c
++++ b/omcid/test/test_model.c
+@@ -1781,6 +1781,39 @@ static void test_offload_mark_ports(void)
+ 	mib_clear(fx_mib);
+ }
+ 
++static void test_offload_mark_filter(void)
++{
++	struct desired des;
++
++	veip_mcast_fill(1);
++	mib_inst_delete(fx_mib, mib_inst_find(fx_mib, ME_CLASS_BRIDGE_PORT,
++					      2310));
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	CHECK(port_of(&des.bridges[0], 2306)->filter.present);
++	CHECK(model_gem_mapped(&des, 2306));
++	CHECK_EQ(t_maps_marked(&des), 0);
++
++	vid_filter_add(2306, 200);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	CHECK(model_gem_find(&des, 2306)->no_offload);
++	CHECK(!model_gem_find(&des, 2310)->no_offload);
++	mib_inst_delete(fx_mib, mib_inst_find(fx_mib, ME_CLASS_VLAN_FILTER,
++					      2306));
++
++	vid_filter_add(513, 200);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	CHECK(model_gem_find(&des, 2306)->no_offload);
++	mib_clear(fx_mib);
++
++	sfu_fill();
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	CHECK(!model_gem_find(&des, 3000)->no_offload);
++	vid_filter_add(0x0102, 100);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	CHECK(model_gem_find(&des, 3000)->no_offload);
++	mib_clear(fx_mib);
++}
++
+ /**
+  * test_mapper_downstream_gem - a downstream GEM port on a mapper
+  *
+@@ -4480,6 +4513,7 @@ int main(void)
+ 	test_veip_flood();
+ 	test_offload_mark();
+ 	test_offload_mark_ports();
++	test_offload_mark_filter();
+ 	test_mapper_downstream_gem();
+ 	test_mapper_null_pointer();
+ 	test_filter_reserved();

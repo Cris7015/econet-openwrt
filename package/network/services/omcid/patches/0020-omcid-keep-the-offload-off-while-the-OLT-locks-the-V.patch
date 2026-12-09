@@ -1,0 +1,461 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 18:05:29 +0100
+Subject: [PATCH] omcid: keep the offload off while the OLT locks the VEIP
+ service
+
+A lock of the VEIP, of the ONU-G or of a circuit pack that carries the
+service puts drop filters on the PON data interface (ITU-T G.988 clause
+A.1.6). A flow in the forwarding engine does not pass them, so it goes on
+through the lock.
+
+Set the offload block of the kernel at a lock and end it at the unlock. The
+request follows the filters: at a lock the drop filters stand before the
+block, at an unlock they are gone before it ends. It goes out only when the
+state differs from the last one the kernel took, and not while the
+reconciler settles after a MIB reset.
+
+A kernel can refuse the request, because it lacks the operation or another
+socket holds the block. The run does not fail then, as the drop filters still
+stop every other frame. The refusal goes to the log once, the status counts
+it, and each later run asks again.
+
+The block belongs to the device and to the command socket. A device that
+goes away takes it along, so omcid forgets it then and sets it again on the
+device that comes back.
+
+A lock of a subscriber port does not set the block: the block would take the
+offload from every service of the ONU.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/README.md           |   8 +++
+ omcid/apply/apply.c       |  23 +++++++++
+ omcid/apply/apply.h       |   6 +++
+ omcid/main.c              |   1 +
+ omcid/status.c            |   3 ++
+ omcid/test/fake_kernel.c  |  20 ++++++++
+ omcid/test/fake_kernel.h  |   4 ++
+ omcid/test/test_apply.c   | 102 ++++++++++++++++++++++++++++++++++++++
+ omcid/test/test_runtime.c |  69 ++++++++++++++++++++++++++
+ 9 files changed, 236 insertions(+)
+
+diff --git a/omcid/README.md b/omcid/README.md
+index 05a6d1a..882eb53 100644
+--- a/omcid/README.md
++++ b/omcid/README.md
+@@ -1045,6 +1045,14 @@ scheduler in place counts, also one with a single GEM port, because control
+ frames take another queue than the data. `kernel_schedulers` in the reply
+ of `audit` shows `offloaded` for each T-CONT.
+ 
++While the OLT locks the VEIP service, `pon0` drops its frames in tc, and the
++offload block of the kernel (`offload-block-set`) keeps every flow of the PON
++device in software. The administrative state of the ONU-G, of the VEIP and of
++their circuit packs locks the service. `offload_block` in the `apply` table of
++`status` is true while omcid holds the block. `offload_block_failures` counts the
++requests the kernel refused; the drop filters stand all the same, and each later
++run asks again. The kernel ends the block when omcid stops.
++
+ omcid logs a request of the OLT that it refuses as a warning, with the
+ result, the message type, the class and the instance, for example
+ `OMCI request refused, instance exists: create MAC bridge port
+diff --git a/omcid/apply/apply.c b/omcid/apply/apply.c
+index b3a1c9c..6401f33 100644
+--- a/omcid/apply/apply.c
++++ b/omcid/apply/apply.c
+@@ -2149,6 +2149,28 @@ static void audit_cb(void *priv)
+ 	ob_timer_set(onu->apply.audit, APPLY_AUDIT_MS);
+ }
+ 
++static void offload_block_commit(struct omcid *onu)
++{
++	struct apply *apply = &onu->apply;
++	bool locked = apply->desired.veip_locked;
++
++	if (apply->offload_blocked == locked) {
++		apply->offload_block_failed = false;
++		return;
++	}
++	if (!pon_dev_offload_block_set(&onu->pon.lib, onu->pon.caps.dev_id,
++				       locked)) {
++		apply->offload_blocked = locked;
++		apply->offload_block_failed = false;
++		return;
++	}
++	apply->stats.offload_block_failures++;
++	if (!apply->offload_block_failed)
++		LOG_W("apply: the kernel refused the offload block: %s",
++		      pon_error(&onu->pon.lib));
++	apply->offload_block_failed = true;
++}
++
+ /**
+  * apply_run - reconcile once
+  * @onu: the daemon
+@@ -2207,6 +2229,7 @@ int apply_run(struct omcid *onu)
+ 		errors += commit_links(onu);
+ 		errors += maps_create(onu);
+ 		errors += commit_tc(onu);
++		offload_block_commit(onu);
+ 		network_publish(onu);
+ 	}
+ 	if (!errors) {
+diff --git a/omcid/apply/apply.h b/omcid/apply/apply.h
+index 7dff0d3..034d8ad 100644
+--- a/omcid/apply/apply.h
++++ b/omcid/apply/apply.h
+@@ -75,6 +75,7 @@ struct observed {
+  * @link_creates: the GEM and gem-mapper network devices created
+  * @link_deletes: the GEM and gem-mapper network devices deleted
+  * @settles: the settles after a MIB reset
++ * @offload_block_failures: the refused requests of the offload block
+  */
+ struct apply_stats {
+ 	uint64_t commits;
+@@ -90,6 +91,7 @@ struct apply_stats {
+ 	uint64_t link_creates;
+ 	uint64_t link_deletes;
+ 	uint64_t settles;
++	uint64_t offload_block_failures;
+ };
+ 
+ /**
+@@ -180,6 +182,8 @@ struct apply_limits {
+  *	      reset
+  * @provisioning: the OLT changed the MIB and is not quiet yet
+  * @pending: a run is scheduled
++ * @offload_blocked: the kernel took the offload block of this process
++ * @offload_block_failed: the last request of the offload block was refused
+  * @last_error: the text of the last failure
+  */
+ struct apply {
+@@ -219,6 +223,8 @@ struct apply {
+ 	bool settling;
+ 	bool provisioning;
+ 	bool pending;
++	bool offload_blocked;
++	bool offload_block_failed;
+ 	char last_error[APPLY_ERR_MAX];
+ };
+ 
+diff --git a/omcid/main.c b/omcid/main.c
+index db8a77e..f692d6d 100644
+--- a/omcid/main.c
++++ b/omcid/main.c
+@@ -567,6 +567,7 @@ static void pon_device(struct omcid_pon *pon, bool present)
+ 		if (onu->omcc_open)
+ 			omcc_close(&onu->omcc);
+ 		onu->omcc_open = false;
++		onu->apply.offload_blocked = false;
+ 		omcc_state_update(onu);
+ 		ob_timer_cancel(onu->omcc_retry);
+ 		onu->omcc_retry_ms = 0;
+diff --git a/omcid/status.c b/omcid/status.c
+index 870c32b..6cfe332 100644
+--- a/omcid/status.c
++++ b/omcid/status.c
+@@ -166,6 +166,9 @@ static void stats_add(struct omcid *onu)
+ 	ob_msg_u64(msg, "audits", onu->apply.stats.audits);
+ 	ob_msg_u32(msg, "mismatches", onu->apply.last_mismatches);
+ 	ob_msg_u32(msg, "schedulers_software", onu->apply.scheds_software);
++	ob_msg_u8(msg, "offload_block", onu->apply.offload_blocked);
++	ob_msg_u64(msg, "offload_block_failures",
++		   onu->apply.stats.offload_block_failures);
+ 	if (onu->apply.last_error[0])
+ 		ob_msg_string(msg, "last_error", onu->apply.last_error);
+ 	ob_msg_table_close(msg, table);
+diff --git a/omcid/test/fake_kernel.c b/omcid/test/fake_kernel.c
+index 75d6e25..f4e30cd 100644
+--- a/omcid/test/fake_kernel.c
++++ b/omcid/test/fake_kernel.c
+@@ -1586,6 +1586,25 @@ int pon_open(struct pon *pon, const struct pon_notify_ops *ops, void *priv)
+ 	return 0;
+ }
+ 
++/**
++ * pon_dev_offload_block_set - set or end the offload block
++ * @pon: the client
++ * @dev_id: the device
++ * @on: true to set the block
++ *
++ * Return: 0, or a planted failure.
++ */
++int pon_dev_offload_block_set(struct pon *pon, uint32_t dev_id, bool on)
++{
++	int err = injected(FAKE_OP_OFFLOAD_BLOCK);
++
++	if (err)
++		return err;
++	log_add("offload-block %u %u", dev_id, on);
++	fake.offload_blocked = on;
++	return 0;
++}
++
+ /**
+  * pon_close - disconnect the client
+  * @pon: the client
+@@ -1594,6 +1613,7 @@ void pon_close(struct pon *pon)
+ {
+ 	if (fake.pon == pon)
+ 		fake.pon = NULL;
++	fake.offload_blocked = false;
+ }
+ 
+ /**
+diff --git a/omcid/test/fake_kernel.h b/omcid/test/fake_kernel.h
+index da7b0d0..b6e29f5 100644
+--- a/omcid/test/fake_kernel.h
++++ b/omcid/test/fake_kernel.h
+@@ -44,6 +44,7 @@
+  * @FAKE_OP_GEM_DEL: pon_gem_del()
+  * @FAKE_OP_MAP_NEW: pon_gem_map_new()
+  * @FAKE_OP_LINK_ADD: pon_gem_link_add() and pon_mapper_link_add()
++ * @FAKE_OP_OFFLOAD_BLOCK: pon_dev_offload_block_set()
+  * @FAKE_OP_COUNT: the number of operations
+  */
+ enum fake_op {
+@@ -58,6 +59,7 @@ enum fake_op {
+ 	FAKE_OP_GEM_DEL,
+ 	FAKE_OP_MAP_NEW,
+ 	FAKE_OP_LINK_ADD,
++	FAKE_OP_OFFLOAD_BLOCK,
+ 	FAKE_OP_COUNT,
+ };
+ 
+@@ -135,6 +137,7 @@ struct fake_gem {
+  * @refusals: how many requests the fake refused
+  * @fail_next: the error each operation returns once, 0 for none
+  * @fail_always: the error each operation returns on every call, 0 for none
++ * @offload_blocked: the client holds the offload block
+  * @link_enabled: whether the last dev-set enabled the link
+  * @serial: the serial number the last dev-set with one carried
+  * @serial_set: a dev-set carried @serial
+@@ -205,6 +208,7 @@ struct fake_kernel {
+ 	unsigned int refusals;
+ 	int fail_next[FAKE_OP_COUNT];
+ 	int fail_always[FAKE_OP_COUNT];
++	bool offload_blocked;
+ 	bool link_enabled;
+ 	uint8_t serial[PON_SERIAL_LEN];
+ 	bool serial_set;
+diff --git a/omcid/test/test_apply.c b/omcid/test/test_apply.c
+index 8b1b338..cf791cb 100644
+--- a/omcid/test/test_apply.c
++++ b/omcid/test/test_apply.c
+@@ -10,6 +10,7 @@
+  * distribution for a bridge and its ports.
+  */
+ #include <errno.h>
++#include <stdio.h>
+ #include <string.h>
+ 
+ #include <libubox/utils.h>
+@@ -1260,6 +1261,104 @@ static void t_dscp_map_set(struct mib_inst *evtocd, const uint8_t *pbit_of)
+ 	mib_attr_set(evtocd, 8, map);
+ }
+ 
++static void t_block_check(unsigned int on, unsigned int calls)
++{
++	char line[FAKE_LOG_LEN];
++	int at;
++
++	CHECK_EQ(apply_run(&onu), 0);
++	CHECK_EQ(fake.offload_blocked, on);
++	CHECK_EQ(onu.apply.offload_blocked, on);
++	CHECK_EQ(fake_log_count("offload-block"), calls);
++	if (!calls)
++		return;
++	snprintf(line, sizeof(line), "offload-block 7 %u", on);
++	at = fake_log_find(line, 0);
++	CHECK(at >= 0);
++	CHECK(fake_log_find("filter-add", 0) >= 0);
++	CHECK(fake_log_find("filter-del", 0) >= 0);
++	CHECK(fake_log_find("filter-add", at) < 0);
++	CHECK(fake_log_find("filter-del", at) < 0);
++	fake.n_log = 0;
++}
++
++static void test_offload_block(void)
++{
++	struct mib_inst *veip, *onu_g;
++
++	setup();
++	onu.pon.caps.dev_id = 7;
++	mib_fill(SCHED_POLICY_STRICT);
++	veip = mib_inst_find(fx_mib, ME_CLASS_VEIP, 0x0201);
++	onu_g = inst(ME_CLASS_ONU_G, 0);
++	t_block_check(0, 0);
++	fake.n_log = 0;
++
++	attr(veip, VEIP_ADMIN_STATE, 1);
++	onu.apply.settling = true;
++	t_block_check(0, 0);
++	onu.apply.settling = false;
++	t_block_check(1, 1);
++	t_block_check(1, 0);
++
++	attr(onu_g, ONU_G_ADMIN_STATE, 1);
++	t_block_check(1, 0);
++	attr(veip, VEIP_ADMIN_STATE, 0);
++	t_block_check(1, 0);
++	fake.n_log = 0;
++	attr(onu_g, ONU_G_ADMIN_STATE, 0);
++	t_block_check(0, 1);
++	t_block_check(0, 0);
++	mib_clear(fx_mib);
++}
++
++static void test_offload_block_refused(void)
++{
++	struct mib_inst *veip;
++	unsigned int warnings;
++
++	setup();
++	warnings = fake_backend.logs[LOG_WARNING];
++	onu.pon.caps.dev_id = 7;
++	mib_fill(SCHED_POLICY_STRICT);
++	veip = mib_inst_find(fx_mib, ME_CLASS_VEIP, 0x0201);
++	attr(veip, VEIP_ADMIN_STATE, 1);
++	fake.fail_always[FAKE_OP_OFFLOAD_BLOCK] = -EOPNOTSUPP;
++	t_block_check(0, 0);
++	CHECK_EQ(onu.apply.stats.offload_block_failures, 1);
++	CHECK_EQ(onu.apply.stats.failures, 0);
++	CHECK_EQ(onu.apply.filters.n, 2);
++	CHECK_EQ(onu.apply.retry_ms, 0);
++	CHECK_EQ(apply_audit(&onu), 0);
++	CHECK_EQ(fake_backend.logs[LOG_WARNING], warnings + 1);
++	t_block_check(0, 0);
++	CHECK_EQ(onu.apply.stats.offload_block_failures, 2);
++	CHECK_EQ(fake_backend.logs[LOG_WARNING], warnings + 1);
++
++	fake.fail_always[FAKE_OP_OFFLOAD_BLOCK] = 0;
++	CHECK_EQ(apply_run(&onu), 0);
++	CHECK(fake.offload_blocked);
++	CHECK_EQ(fake_log_count("offload-block 7 1"), 1);
++	mib_clear(fx_mib);
++}
++
++static void test_offload_block_uni(void)
++{
++	struct mib_inst *port, *uni;
++
++	setup();
++	sfu_fill();
++	port = mib_inst_find(fx_mib, ME_CLASS_BRIDGE_PORT, 0x0101);
++	uni = inst(ME_CLASS_PPTP_ETH_UNI,
++		   mib_attr_uint(port, BRIDGE_PORT_TP_POINTER));
++	attr(uni, UNI_ADMIN_STATE, 1);
++	CHECK_EQ(apply_run(&onu), 0);
++	CHECK(onu.apply.desired.bridges[0].ports[0].locked);
++	CHECK(!fake.offload_blocked);
++	CHECK_EQ(fake_log_count("offload-block"), 0);
++	mib_clear(fx_mib);
++}
++
+ /**
+  * test_filter_siblings - a replace keeps the other filters of its priority
+  *
+@@ -1614,6 +1713,9 @@ int main(void)
+ 	test_mac_filters();
+ 	test_rate_limit();
+ 	test_filter_siblings();
++	test_offload_block();
++	test_offload_block_refused();
++	test_offload_block_uni();
+ 	test_links_mine();
+ 	test_limits_devices();
+ 	test_sched_weighted();
+diff --git a/omcid/test/test_runtime.c b/omcid/test/test_runtime.c
+index 9295fd8..610fb37 100644
+--- a/omcid/test/test_runtime.c
++++ b/omcid/test/test_runtime.c
+@@ -36,6 +36,9 @@
+ 
+ static struct omcid *onu = &omcid;
+ 
++static void t_dev_gone(void);
++static void t_dev_new(uint32_t dev_id, const char *name);
++
+ /**
+  * t_config - the configuration every daemon of this test starts with
+  */
+@@ -515,6 +518,71 @@ static void test_lab_offload(void)
+ 	t_stop();
+ }
+ 
++static void t_lab_start(void)
++{
++	fake_backend_reset();
++	memset(onu, 0, sizeof(*onu));
++	fake_config_set("onu", 0, "serial", T_SERIAL);
++	fake_config_set("veip", 0, "device", "");
++	CHECK_EQ(omcid_start(onu, "omci", 0, -1), 0);
++}
++
++static void t_lab_provision(const char *const *last)
++{
++	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	t_lab_replay(lab_requests, ARRAY_SIZE(lab_requests));
++	t_lab_replay(last, 1);
++	CHECK_EQ(fake_log_count("offload-block"), 0);
++	fake_timer_fire(onu->apply.quiet_timer);
++}
++
++static void test_lab_lock(void)
++{
++	static const char *const lock[] = { "b748480a0149020180000100" };
++	static const char *const unlock[] = { "b749480a01490201800000" };
++	const struct fake_field *field;
++	struct ob_msg reply;
++
++	fake_reset();
++	t_dev(T_DEV_ID, PON_PLOAM_STATE_O5)->mode = PON_MODE_GPON;
++	t_lab_start();
++	t_lab_provision(lock);
++	CHECK(onu->apply.desired.veip_locked);
++	CHECK_EQ(onu->apply.filters.n, 2);
++	CHECK_EQ(fake_log_count("offload-block 1 1"), 1);
++	CHECK(fake.offload_blocked);
++	CHECK_EQ(fake_method_call("status", NULL, &reply), 0);
++	field = fake_msg_find(&reply, "offload_block");
++	CHECK(field && field->value == 1);
++	field = fake_msg_find(&reply, "offload_block_failures");
++	CHECK(field && field->value == 0);
++
++	t_stop();
++	CHECK(!fake.offload_blocked);
++	fake.n_log = 0;
++	t_lab_start();
++	CHECK(fake_timer_armed(onu->apply.run));
++	fake_timer_fire(onu->apply.run);
++	CHECK(!onu->apply.desired.veip_locked);
++	CHECK(!fake.offload_blocked);
++	t_lab_provision(lock);
++	CHECK(fake.offload_blocked);
++	CHECK_EQ(fake_log_count("offload-block 1 1"), 1);
++
++	t_dev_gone();
++	fake.offload_blocked = false;
++	fake.n_log = 0;
++	t_dev_new(T_DEV_ID + 1, "pon1");
++	fake_timer_fire(onu->apply.run);
++	CHECK_EQ(fake_log_count("offload-block 2 1"), 1);
++
++	t_lab_replay(unlock, 1);
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK_EQ(fake_log_count("offload-block 2 0"), 1);
++	CHECK(!fake.offload_blocked);
++	t_stop();
++}
++
+ /**
+  * test_audit_fails - the audit method answers an error for a failed dump
+  */
+@@ -1702,6 +1770,7 @@ int main(void)
+ 	test_omcc_request();
+ 	test_change_waits();
+ 	test_lab_offload();
++	test_lab_lock();
+ 	test_audit_fails();
+ 	test_iphost_status_fails();
+ 	test_ploam_mib_reset();

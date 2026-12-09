@@ -1,0 +1,203 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 07:57:02 +0100
+Subject: [PATCH 3/3] omcid: start the GEM port PM from a baseline after a new
+ Port-ID
+
+The Port-ID of a GEM port network CTP is writable (ITU-T G.988 clause
+9.2.3). The PM instance shares the instance id of the CTP and counts the
+events of its GEM port (clause 9.2.13). pm_source_key() does not see the
+Port-ID, so the totals of the new port were compared with the totals of
+the old one: the test shows 4999002 frames instead of 6. The difference
+can also raise a false threshold crossing alert.
+
+Put the Port-ID in the key of the source.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/me/hooks.c       |  1 -
+ omcid/omci/pm.c        | 43 +++++++++++++++++++++++++++++++++---------
+ omcid/omci/pm.h        |  1 +
+ omcid/pm_source.c      |  2 +-
+ omcid/test/test_core.c | 42 +++++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 78 insertions(+), 11 deletions(-)
+
+diff --git a/omcid/me/hooks.c b/omcid/me/hooks.c
+index d14cfb7..3e47504 100644
+--- a/omcid/me/hooks.c
++++ b/omcid/me/hooks.c
+@@ -32,7 +32,6 @@
+ #define QUEUE_PORT_PRIORITY		2
+ #define QUEUE_PRIORITY_LEN		2
+ 
+-#define GEM_CTP_PORT_ID			1
+ #define GEM_CTP_ENCRYPTION_STATE	8
+ #define GEM_CTP_KEY_RING		10
+ #define GEM_CTP_UNENCRYPTED		0
+diff --git a/omcid/omci/pm.c b/omcid/omci/pm.c
+index 3739455..58c9c38 100644
+--- a/omcid/omci/pm.c
++++ b/omcid/omci/pm.c
+@@ -336,16 +336,38 @@ static uint64_t counter_add(struct mib_inst *inst, const struct me_attr *attr,
+ 	return value + delta;
+ }
+ 
++/**
++ * gem_port_of - the GEM port a PM instance counts
++ * @omci: the core
++ * @inst: the PM instance
++ *
++ * Return: the Port-ID of the GEM port network CTP that shares the instance
++ * id of a GEM port network CTP PM instance, or 0 for any other class and
++ * for a CTP that does not exist.
++ */
++static uint16_t gem_port_of(struct omci *omci, struct mib_inst *inst)
++{
++	struct mib_inst *ctp;
++
++	if (inst->class_id != ME_CLASS_GEM_CTP_PM)
++		return 0;
++	ctp = mib_inst_find(&omci->mib, ME_CLASS_GEM_CTP, inst->instance);
++	return ctp ? mib_attr_uint(ctp, GEM_CTP_PORT_ID) : 0;
++}
++
+ /**
+  * pm_source_key - the source a PM instance reads
++ * @omci: the core
+  * @inst: the PM instance
+  *
+- * Return: the parent class, the parent instance and the direction in one
+- * value; two instances with the same key read the same totals.
++ * Return: the GEM port, the parent class, the parent instance and the
++ * direction in one value; two instances with the same key read the same
++ * totals.
+  */
+-static uint64_t pm_source_key(struct mib_inst *inst)
++static uint64_t pm_source_key(struct omci *omci, struct mib_inst *inst)
+ {
+-	return (uint64_t)pm_parent_class(inst) << 32 |
++	return (uint64_t)gem_port_of(omci, inst) << 48 |
++	       (uint64_t)pm_parent_class(inst) << 32 |
+ 	       (uint64_t)pm_parent_instance(inst) << 16 | pm_is_upstream(inst);
+ }
+ 
+@@ -358,9 +380,10 @@ static uint64_t pm_source_key(struct mib_inst *inst)
+  * The events are counted from the totals of the last read, so that no
+  * event is lost at an interval end. A source total that went down restarted
+  * from 0. A counter whose collection is disabled keeps its value. When the
+- * control block names another parent or direction than the last read, the
+- * totals of the last read belong to another source: the read becomes the
+- * new baseline and adds nothing.
++ * control block names another parent or direction than the last read, or
++ * the GEM port network CTP another Port-ID, the totals of the last read
++ * belong to another source: the read becomes the new baseline and adds
++ * nothing.
+  *
+  * Return: true when the source was read.
+  */
+@@ -369,6 +392,7 @@ static bool accumulate(struct omci *omci, struct mib_inst *inst,
+ {
+ 	const struct me_class *cls = inst->cls;
+ 	uint64_t raw[ME_ATTR_MAX + 1];
++	uint64_t source;
+ 	uint16_t appeared;
+ 	unsigned int n;
+ 	int absent;
+@@ -380,9 +404,10 @@ static bool accumulate(struct omci *omci, struct mib_inst *inst,
+ 	if (absent < 0)
+ 		return false;
+ 
+-	if (entry->source != pm_source_key(inst)) {
++	source = pm_source_key(omci, inst);
++	if (entry->source != source) {
+ 		entry->have_raw = false;
+-		entry->source = pm_source_key(inst);
++		entry->source = source;
+ 	}
+ 
+ 	appeared = entry->absent & ~absent;
+diff --git a/omcid/omci/pm.h b/omcid/omci/pm.h
+index fc6b9ed..619c27c 100644
+--- a/omcid/omci/pm.h
++++ b/omcid/omci/pm.h
+@@ -23,6 +23,7 @@
+ #define PM_SAMPLE_MS		10000
+ #define PM_SYNC_TIME_LEN	7
+ #define PM_COUNTER_FIRST	3
++#define GEM_CTP_PORT_ID		1
+ 
+ #define PM_CONTROL_BLOCK_LEN	16
+ #define PM_CONTROL_THRESHOLD	0
+diff --git a/omcid/pm_source.c b/omcid/pm_source.c
+index e2372df..84f2a9e 100644
+--- a/omcid/pm_source.c
++++ b/omcid/pm_source.c
+@@ -503,7 +503,7 @@ static int gem_read(struct omcid *onu, struct mib_inst *inst,
+ 	if (!ctp)
+ 		return -1;
+ 	if (pon_stats_get(&onu->pon.lib, onu->pon.caps.dev_id,
+-			  mib_attr_uint(ctp, 1), &stats))
++			  mib_attr_uint(ctp, GEM_CTP_PORT_ID), &stats))
+ 		return -1;
+ 	counters[3] = stats.tx_frames;
+ 	counters[4] = stats.rx_frames;
+diff --git a/omcid/test/test_core.c b/omcid/test/test_core.c
+index 30aca1e..690742a 100644
+--- a/omcid/test/test_core.c
++++ b/omcid/test/test_core.c
+@@ -2183,6 +2183,47 @@ static void test_pm_accum_disable(void)
+ 	mock.gem_source = false;
+ }
+ 
++/**
++ * test_pm_port_change - a new Port-ID of the CTP starts from a baseline
++ *
++ * The mock source returns the totals of the new GEM port after the Set: the
++ * difference to the totals of the old port counts no event (ITU-T G.988
++ * clauses 9.2.3 and 9.2.13).
++ */
++static void test_pm_port_change(void)
++{
++	uint8_t pm_create[2] = { PM_NULL_POINTER >> 8, PM_NULL_POINTER & 0xff };
++	uint8_t ctp[14] = { 0x01, 0x05, 0x80, 0x00, 0x03 };
++	uint8_t set[4] = { 0x80, 0x00, 0x01, 0x06 };
++	uint16_t tci = 0x0e80;
++
++	memset(mock.gem_counters, 0, sizeof(mock.gem_counters));
++	mock.gem_source = true;
++	mock.gem_counters[3] = 1000;
++	CHECK_EQ(request(tci++, OMCI_MT_CREATE, ME_CLASS_GEM_CTP, 0x29, ctp,
++			 sizeof(ctp), true), 1);
++	CHECK_EQ(reply_contents()[0], OMCI_RESULT_OK);
++	CHECK_EQ(request(tci++, OMCI_MT_CREATE, 341, 0x29, pm_create,
++			 sizeof(pm_create), true), 1);
++	omci.pm.interval_start = mock.now;
++	mock.gem_counters[3] += 4;
++	pm_sample_take();
++
++	CHECK_EQ(request(tci++, OMCI_MT_SET, ME_CLASS_GEM_CTP, 0x29, set,
++			 sizeof(set), true), 1);
++	CHECK_EQ(reply_contents()[0], OMCI_RESULT_OK);
++	mock.gem_counters[3] = 5000000;
++	pm_sample_take();
++	mock.gem_counters[3] += 2;
++	CHECK_EQ(first_counter_get(tci++, OMCI_MT_GET_CURRENT_DATA, 341, 0x29),
++		 6);
++
++	CHECK_EQ(request(tci++, OMCI_MT_DELETE, 341, 0x29, NULL, 0, true), 1);
++	CHECK_EQ(request(tci++, OMCI_MT_DELETE, ME_CLASS_GEM_CTP, 0x29, NULL,
++			 0, true), 1);
++	mock.gem_source = false;
++}
++
+ /**
+  * test_pm_source_change - a new parent or direction starts from a baseline
+  *
+@@ -4487,6 +4528,7 @@ int main(void)
+ 	test_threshold_64_default();
+ 	test_pm_accum_disable();
+ 	test_pm_source_change();
++	test_pm_port_change();
+ 	test_pm_tca_disable();
+ 	test_pm_threshold_class();
+ 	test_pm_threshold_32_ones();

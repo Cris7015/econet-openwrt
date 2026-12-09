@@ -1,0 +1,668 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 18:47:50 +0100
+Subject: [PATCH] omcid: end a kept OLT session once the crash window is over
+
+After three OLT sessions ended within an hour, a start of omcid keeps the
+session. It does the same if it cannot write its record. The OLT then sees
+no change and does not provision the ONU, so the subscriber side would stay
+closed without a limit.
+
+Set a timer for the rest of the hour, or for an hour without a record. If
+the subscriber side is still closed then, end the session, so that the OLT
+ranges and provisions the ONU. The timer does nothing if the side is open,
+if the OLT provisions the ONU at that moment, or if there is no session. It
+does not depend on the link. A daemon that still crashes starts with the
+same record, so the link goes down no more often than the limit allows.
+
+In a kept session the OLT does not know that the MIB is empty. A write that
+is not a MIB reset is routine there and says nothing about a lock, so it
+does not open the subscriber side. Once the link leaves O5 and O6, the
+session is over and any first write counts again; session_kept follows.
+
+The status names what a closed subscriber side waits for as closed_reason.
+
+The start and the timer share one function that ends the session or waits
+another hour. Two differences remain. The start needs the record, because
+it limits a crash loop. The timer does not: the daemon ran for the wait,
+and a file that cannot be written would else keep the side closed without
+a limit. And only the start decides that the session is kept; a refused
+stop at the timer does not, because the link can have been lost since.
+
+If the start cannot read the PON device again, the state read a moment
+before counts, so a session in O5 or O6 is always ended or kept. If the
+kernel refuses the start of the link after the timer stopped it, omcid
+repeats the request every 10 s. The log holds the first refusal and the
+end of the refusals. The loss of the PON device cancels the timer, because
+its session is gone.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/README.md           |  16 ++-
+ omcid/apply/apply.c       |   3 +-
+ omcid/identity.c          |   9 +-
+ omcid/main.c              |   9 +-
+ omcid/omcid.h             |  13 ++-
+ omcid/session.c           |  87 +++++++++++---
+ omcid/status.c            |   4 +
+ omcid/test/fake_kernel.c  |   9 +-
+ omcid/test/fake_kernel.h  |   4 +
+ omcid/test/test_runtime.c | 230 ++++++++++++++++++++++++++++++++++++++
+ 10 files changed, 358 insertions(+), 26 deletions(-)
+
+diff --git a/omcid/README.md b/omcid/README.md
+index 0965f06..4bb0d3c 100644
+--- a/omcid/README.md
++++ b/omcid/README.md
+@@ -743,8 +743,16 @@ than an hour after the one before, a start leaves the session as it is and
+ logs a warning. The same holds if omcid cannot write the file. A start an
+ hour after the last end, or after a clean stop, counts from 0.
+ 
+-`status` reports the count as `session_ends`. `session_kept` is true if
+-omcid started in a session and did not end it.
++The subscriber side stays closed in a kept session. An hour after the last end,
++or after a start that could not write the file, omcid ends the session, unless the
++subscriber side is open or the OLT provisions the ONU at that time. In a kept
++session only a MIB reset opens the subscriber side, because the OLT does not know
++that the MIB is empty. The loss of the PON device ends the wait. If the kernel
++refuses the start of the link after that end, omcid sends the request again every
++10 s. The log holds the first refusal and the end of the refusals.
++
++`status` reports the count as `session_ends`. `session_kept` is true while the
++session is older than the start of omcid.
+ 
+ ## Configuration, `/etc/config/omci`
+ 
+@@ -1058,7 +1066,9 @@ OLT locks the service. It closes the subscriber side: `pon0` drops all frames in
+ both directions, and the offload block is set. The first write of the OLT, a MIB
+ reset, Create, Set or Delete, starts a settle. The end of that settle in O5 opens
+ the subscriber side, unless the MIB holds a lock then. `closed` in the `apply`
+-table of `status` tells. `close_failed` is true as long as the drop filters are not
++table of `status` tells, and `closed_reason` says what omcid waits for:
++`provisioning`, or `session-retry` while a kept session has its hour (section "A
++start in an OLT session"). `close_failed` is true as long as the drop filters are not
+ in place. omcid then tries again and applies nothing else, and the subscriber side
+ does not open before the filters were in place. An ONU without an OLT stays closed,
+ and so does one whose
+diff --git a/omcid/apply/apply.c b/omcid/apply/apply.c
+index 470a620..91462f9 100644
+--- a/omcid/apply/apply.c
++++ b/omcid/apply/apply.c
+@@ -2487,7 +2487,8 @@ void apply_activity(struct omcid *onu, bool mib_changed)
+ {
+ 	struct apply *apply = &onu->apply;
+ 
+-	if (mib_changed && apply->closed && !apply->settling)
++	if (mib_changed && apply->closed && !apply->settling &&
++	    !onu->session_kept)
+ 		settle_begin(onu);
+ 	if (!mib_changed && !apply->provisioning)
+ 		return;
+diff --git a/omcid/identity.c b/omcid/identity.c
+index f747ea7..90c9e08 100644
+--- a/omcid/identity.c
++++ b/omcid/identity.c
+@@ -252,10 +252,15 @@ int omcid_identity_apply(struct omcid *onu)
+ 	memcpy(cfg.serial, onu->cfg.serial, PON_SERIAL_LEN);
+ 	credential_fill(onu, &cfg);
+ 	if (identity_send(onu, &cfg)) {
+-		LOG_E("dev-set identity and enable refused: %s",
+-		      pon_error(&onu->pon.lib));
++		if (!onu->identity_refused)
++			LOG_E("dev-set identity and enable refused: %s",
++			      pon_error(&onu->pon.lib));
++		onu->identity_refused = true;
+ 		return -1;
+ 	}
++	if (onu->identity_refused)
++		LOG_N("the kernel takes the identity again");
++	onu->identity_refused = false;
+ 	was_enabled = onu->pon.caps.enable;
+ 	onu->pon.caps.enable = 1;
+ 	memcpy(onu->pon.caps.serial, cfg.serial, PON_SERIAL_LEN);
+diff --git a/omcid/main.c b/omcid/main.c
+index 09f0498..d8779c2 100644
+--- a/omcid/main.c
++++ b/omcid/main.c
+@@ -412,6 +412,8 @@ static void pon_ploam(struct omcid_pon *pon, uint32_t state)
+ 	onu->ploam_changes++;
+ 	LOG_I("ploam %s",
+ 	      pon_ploam_state_name_mode(state, onu->pon.caps.mode));
++	if (!omcid_session_ploam(state))
++		onu->session_kept = false;
+ 	omcid_disabled_update(onu, state);
+ 	omcid_ber_restart(onu);
+ 	omcc_state_update(onu);
+@@ -568,7 +570,10 @@ static void pon_device(struct omcid_pon *pon, bool present)
+ 			omcc_close(&onu->omcc);
+ 		onu->omcc_open = false;
+ 		onu->apply.offload_blocked = false;
++		onu->session_kept = false;
++		onu->session_waits = false;
+ 		omcc_state_update(onu);
++		ob_timer_cancel(onu->session_retry);
+ 		ob_timer_cancel(onu->omcc_retry);
+ 		onu->omcc_retry_ms = 0;
+ 		return;
+@@ -731,8 +736,9 @@ int omcid_start(struct omcid *onu, const char *package, unsigned int flags,
+ 	onu->reboot_timer = ob_timer_new(reboot_now, onu);
+ 	onu->omcc_retry = ob_timer_new(omcc_retry_cb, onu);
+ 	onu->reboot_drain = ob_timer_new(reboot_drain_cb, onu);
++	onu->session_retry = ob_timer_new(omcid_session_retry, onu);
+ 	if (!onu->poll || !onu->reboot_timer || !onu->omcc_retry ||
+-	    !onu->reboot_drain)
++	    !onu->reboot_drain || !onu->session_retry)
+ 		return -1;
+ 
+ 	if (omcid_pon_open(&onu->pon, &pon_ops, onu))
+@@ -796,6 +802,7 @@ void omcid_stop(struct omcid *onu)
+ 	ob_timer_free(onu->reboot_timer);
+ 	ob_timer_free(onu->omcc_retry);
+ 	ob_timer_free(onu->reboot_drain);
++	ob_timer_free(onu->session_retry);
+ 	omcc_close(&onu->omcc);
+ 	pon_nl_close(&onu->rtnl);
+ 	oa_ethtool_close(&onu->ethtool);
+diff --git a/omcid/omcid.h b/omcid/omcid.h
+index 72ee6f6..2c314fc 100644
+--- a/omcid/omcid.h
++++ b/omcid/omcid.h
+@@ -32,6 +32,7 @@
+ #define OMCID_IPHOST_MAC_OFFSET	2
+ #define OMCID_SESSION_ENDS_MAX	3
+ #define OMCID_SESSION_WINDOW_MS	3600000
++#define OMCID_IDENTITY_RETRY_MS	10000
+ 
+ enum omcc_source {
+ 	OMCC_SOURCE_KERNEL,
+@@ -106,6 +107,8 @@ struct omcid_fec {
+  * @reboot_timer: the timer that reboots the system
+  * @reboot_drain: the timer that waits for the empty queues before a reboot
+  * @omcc_retry: the timer that tries to own the OMCI channel again
++ * @session_retry: the timer that ends a kept OLT session, or that starts the
++ *		   link again after the end
+  * @omcc_retry_ms: the delay of the next try, 0 before the first
+  * @frames: the ring of the last PDUs
+  * @frame_next: the slot of @frames the next PDU takes
+@@ -123,7 +126,10 @@ struct omcid_fec {
+  * @mib_reset_seen: the OLT reset the MIB since the start
+  * @session_ends: the OLT sessions omcid ended since the last clean stop, see
+  *		  omcid_session_renew()
+- * @session_kept: omcid started in an OLT session and did not end it
++ * @session_kept: the OLT session is older than this start, and omcid did not
++ *		  end it
++ * @identity_refused: the kernel refused the last identity request
++ * @session_waits: @session_retry is set to end the session
+  * @veip_derived: the VEIP device follows the data interface of the PON
+  *		  device
+  * @olt_vendor_changed: the Set of the OLT-G (ITU-T G.988 clause 9.12.2) in
+@@ -151,6 +157,7 @@ struct omcid {
+ 	struct ob_timer *reboot_timer;
+ 	struct ob_timer *reboot_drain;
+ 	struct ob_timer *omcc_retry;
++	struct ob_timer *session_retry;
+ 	unsigned int omcc_retry_ms;
+ 	struct omcid_frame frames[OMCID_FRAME_RING];
+ 	unsigned int frame_next;
+@@ -167,6 +174,8 @@ struct omcid {
+ 	bool mib_reset_seen;
+ 	unsigned int session_ends;
+ 	bool session_kept;
++	bool session_waits;
++	bool identity_refused;
+ 	bool veip_derived;
+ 	bool olt_vendor_changed;
+ 	uint32_t nokia_avc_ticks;
+@@ -186,7 +195,9 @@ void omcid_olt_quirks_reapply(struct omcid *onu);
+ void omcid_alarms_apply(struct omcid *onu, uint32_t alarms);
+ int omcid_identity_apply(struct omcid *onu);
+ int omcid_session_end(struct omcid *onu);
++bool omcid_session_ploam(uint32_t ploam);
+ void omcid_session_renew(struct omcid *onu);
++void omcid_session_retry(void *priv);
+ void omcid_session_record_clear(void);
+ void omcid_disabled_update(struct omcid *onu, uint32_t ploam);
+ void omcid_uni_link_set(struct omcid *onu, uint16_t instance, bool up,
+diff --git a/omcid/session.c b/omcid/session.c
+index 5460193..0a7284f 100644
+--- a/omcid/session.c
++++ b/omcid/session.c
+@@ -45,6 +45,68 @@ static int record_write(const struct session_record *record)
+ 	return 0;
+ }
+ 
++static void session_wait(struct omcid *onu, uint64_t ms)
++{
++	onu->session_waits = true;
++	ob_timer_set(onu->session_retry, ms);
++	LOG_N("the OLT session ends in %" PRIu64 " s unless the OLT provisions the ONU before",
++	      ms / 1000);
++}
++
++static int session_finish(struct omcid *onu, unsigned int ends,
++			  bool record_needed)
++{
++	struct session_record record = {
++		.ends = ends + 1,
++		.last = omcid_now(),
++	};
++	int err = record_write(&record);
++
++	if (err)
++		LOG_E("cannot write %s: %s", OMCID_SESSION_RECORD,
++		      strerror(errno));
++	if ((err && record_needed) || omcid_session_end(onu)) {
++		session_wait(onu, OMCID_SESSION_WINDOW_MS);
++		return -1;
++	}
++	onu->session_ends = record.ends;
++	onu->session_kept = false;
++	return 0;
++}
++
++/**
++ * omcid_session_ploam - whether the OLT has a session with the ONU
++ * @ploam: the PLOAM state
++ *
++ * Return: true in O5 and O6.
++ */
++bool omcid_session_ploam(uint32_t ploam)
++{
++	return ploam == PON_PLOAM_STATE_O5 || ploam == PON_PLOAM_STATE_O6;
++}
++
++static bool session_stale(const struct omcid *onu)
++{
++	return onu->apply.closed && !onu->apply.settling &&
++	       omcid_session_ploam(onu->pon.caps.ploam);
++}
++
++/**
++ * omcid_session_retry - end the OLT session that the start kept
++ * @priv: the daemon
++ */
++void omcid_session_retry(void *priv)
++{
++	struct omcid *onu = priv;
++	bool waited = onu->session_waits;
++
++	onu->session_waits = false;
++	if (waited && (!session_stale(onu) || session_finish(onu, 0, false)))
++		return;
++	if (omcid_identity_apply(onu))
++		ob_timer_set(onu->session_retry, OMCID_IDENTITY_RETRY_MS);
++}
++
+ /**
+  * omcid_session_renew - end an OLT session that omcid has no MIB for
+  * @onu: the daemon, at its start, before omcid_identity_apply()
+@@ -58,7 +120,7 @@ static int record_write(const struct session_record *record)
+  * A daemon that crashes comes back at the rate of the process manager. The
+  * number of sessions ended goes into a file, which only a clean stop removes.
+  * After OMCID_SESSION_ENDS_MAX ends, less than OMCID_SESSION_WINDOW_MS apart,
+- * the session stays.
++ * the session stays until the window is over, see omcid_session_retry().
+  */
+ void omcid_session_renew(struct omcid *onu)
+ {
+@@ -68,29 +130,20 @@ void omcid_session_renew(struct omcid *onu)
+ 
+ 	record_read(&record, now);
+ 	onu->session_ends = record.ends;
+-	if (omcid_pon_dev_refresh(&onu->pon) || !caps->enable ||
+-	    !onu->cfg.serial_set)
+-		return;
+-	if (caps->ploam != PON_PLOAM_STATE_O5 &&
+-	    caps->ploam != PON_PLOAM_STATE_O6)
++	if (omcid_pon_dev_refresh(&onu->pon))
++		LOG_W("cannot read the PON device again, its last state counts: %s",
++		      pon_error(&onu->pon.lib));
++	if (!caps->enable || !onu->cfg.serial_set ||
++	    !omcid_session_ploam(caps->ploam))
+ 		return;
+ 	onu->session_kept = true;
+ 	if (record.ends >= OMCID_SESSION_ENDS_MAX) {
+ 		LOG_W("the MIB is empty, but omcid ended %u OLT sessions after crashes, this one stays",
+ 		      record.ends);
++		session_wait(onu, record.last + OMCID_SESSION_WINDOW_MS - now);
+ 		return;
+ 	}
+-	record.ends++;
+-	record.last = now;
+-	if (record_write(&record)) {
+-		LOG_E("cannot write %s, the OLT session stays with an empty MIB: %s",
+-		      OMCID_SESSION_RECORD, strerror(errno));
+-		return;
+-	}
+-	if (omcid_session_end(onu))
+-		return;
+-	onu->session_ends = record.ends;
+-	onu->session_kept = false;
++	session_finish(onu, record.ends, true);
+ }
+ 
+ /**
+diff --git a/omcid/status.c b/omcid/status.c
+index edbc32c..34eb3ad 100644
+--- a/omcid/status.c
++++ b/omcid/status.c
+@@ -154,6 +154,10 @@ static void stats_add(struct omcid *onu)
+ 	ob_msg_u8(msg, "settling", onu->apply.settling);
+ 	ob_msg_u8(msg, "closed", onu->apply.closed);
+ 	ob_msg_u8(msg, "close_failed", onu->apply.close_failed);
++	if (onu->apply.closed)
++		ob_msg_string(msg, "closed_reason",
++			      onu->session_waits ? "session-retry" :
++			      "provisioning");
+ 	ob_msg_u64(msg, "commits", onu->apply.stats.commits);
+ 	ob_msg_u64(msg, "creates", onu->apply.stats.creates);
+ 	ob_msg_u64(msg, "deletes", onu->apply.stats.deletes);
+diff --git a/omcid/test/fake_kernel.c b/omcid/test/fake_kernel.c
+index 5d49fb7..81f4b22 100644
+--- a/omcid/test/fake_kernel.c
++++ b/omcid/test/fake_kernel.c
+@@ -240,6 +240,10 @@ static void link_stop_notify(void)
+  */
+ int pon_dev_set(struct pon *pon, const struct pon_dev_config *cfg)
+ {
++	int err = injected(FAKE_OP_DEV_SET);
++
++	if (err)
++		return err;
+ 	if ((cfg->has & PON_DEV_F_DISABLED) && fake.link_enabled) {
+ 		fake.refusals++;
+ 		return -EBUSY;
+@@ -1705,12 +1709,15 @@ int pon_event_process(struct pon *pon)
+  * @cb: called for each device
+  * @arg: passed to @cb
+  *
+- * Return: 0.
++ * Return: 0, or the injected error.
+  */
+ int pon_dev_dump(struct pon *pon, pon_dev_cb cb, void *arg)
+ {
++	int err = injected(FAKE_OP_DEV_DUMP);
+ 	unsigned int i;
+ 
++	if (err)
++		return err;
+ 	for (i = 0; i < fake.n_devs; i++)
+ 		cb(arg, &fake.devs[i]);
+ 	return 0;
+diff --git a/omcid/test/fake_kernel.h b/omcid/test/fake_kernel.h
+index 31923cb..1c0d0ae 100644
+--- a/omcid/test/fake_kernel.h
++++ b/omcid/test/fake_kernel.h
+@@ -46,6 +46,8 @@
+  * @FAKE_OP_MAP_NEW: pon_gem_map_new()
+  * @FAKE_OP_LINK_ADD: pon_gem_link_add() and pon_mapper_link_add()
+  * @FAKE_OP_OFFLOAD_BLOCK: pon_dev_offload_block_set()
++ * @FAKE_OP_DEV_SET: pon_dev_set()
++ * @FAKE_OP_DEV_DUMP: pon_dev_dump()
+  * @FAKE_OP_COUNT: the number of operations
+  */
+ enum fake_op {
+@@ -62,6 +64,8 @@ enum fake_op {
+ 	FAKE_OP_MAP_NEW,
+ 	FAKE_OP_LINK_ADD,
+ 	FAKE_OP_OFFLOAD_BLOCK,
++	FAKE_OP_DEV_SET,
++	FAKE_OP_DEV_DUMP,
+ 	FAKE_OP_COUNT,
+ };
+ 
+diff --git a/omcid/test/test_runtime.c b/omcid/test/test_runtime.c
+index ad566df..41252ce 100644
+--- a/omcid/test/test_runtime.c
++++ b/omcid/test/test_runtime.c
+@@ -1526,6 +1526,223 @@ static void test_session_crash_loop(void)
+ 	t_stop();
+ }
+ 
++static void t_reason(const char *reason)
++{
++	const struct fake_field *field;
++	struct ob_msg reply;
++
++	t_closed_check(reason);
++	CHECK_EQ(fake_method_call("status", NULL, &reply), 0);
++	field = fake_msg_find(&reply, "closed_reason");
++	CHECK(reason ? field && !strcmp(field->text, reason) : !field);
++	CHECK_EQ(fake_timer_armed(onu->session_retry), onu->session_waits);
++}
++
++static void t_kept_start(uint64_t age)
++{
++	t_record_write(OMCID_SESSION_ENDS_MAX, age);
++	t_session_start(PON_PLOAM_STATE_O5, 1);
++	fake.devs[0].has |= PON_DEV_F_OMCC | PON_DEV_F_OMCC_READY;
++	CHECK_EQ(omcid_start(onu, "omci", 0, -1), 0);
++	CHECK(onu->session_kept);
++	CHECK_EQ(fake.n_dev_set, 1);
++	t_reason("session-retry");
++}
++
++static void test_session_retry(void)
++{
++	unsigned int ms, minute = 60000;
++
++	t_kept_start(10 * minute);
++	ms = fake_timer_ms(onu->session_retry);
++	CHECK(ms <= 50 * minute && ms > 49 * minute);
++	fake_timer_fire(onu->apply.run);
++	fake_timer_fire(onu->apply.audit);
++	t_reason("session-retry");
++	t_ploam(PON_PLOAM_STATE_O6);
++	CHECK(onu->session_kept);
++	t_ploam(PON_PLOAM_STATE_O1);
++	CHECK(!onu->session_kept);
++	t_reason("session-retry");
++	t_ploam(PON_PLOAM_STATE_O5);
++	t_reason("session-retry");
++
++	fake_timer_fire(onu->session_retry);
++	CHECK_EQ(fake.n_dev_set, 3);
++	CHECK_EQ(fake.refusals, 0);
++	CHECK(fake.link_enabled);
++	CHECK(!onu->operational);
++	CHECK_EQ(onu->session_ends, 1);
++	CHECK(!onu->session_kept);
++	t_reason("provisioning");
++	t_session_crash();
++	t_session_start(PON_PLOAM_STATE_O5, 1);
++	CHECK_EQ(omcid_start(onu, "omci", 0, -1), 0);
++	CHECK_EQ(onu->session_ends, 2);
++	t_stop();
++}
++
++static void test_session_retry_opens(void)
++{
++	t_kept_start(0);
++	fake_timer_fire(onu->session_retry);
++	CHECK_EQ(fake.n_dev_set, 3);
++	t_ploam(PON_PLOAM_STATE_O5);
++	t_event(PON_EVENT_TYPE_OMCC_UP, 0);
++	t_open_empty();
++	t_reason(NULL);
++	t_stop();
++}
++
++static void test_session_retry_late(void)
++{
++	t_kept_start(0);
++	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	t_reason("session-retry");
++	fake_timer_fire(onu->session_retry);
++	CHECK_EQ(fake.n_dev_set, 1);
++	fake_timer_fire(onu->apply.cap_timer);
++	t_reason(NULL);
++	t_stop();
++
++	t_kept_start(0);
++	t_open_empty();
++	t_reason(NULL);
++	fake_timer_fire(onu->session_retry);
++	CHECK_EQ(fake.n_dev_set, 1);
++	CHECK(onu->operational);
++	t_reason(NULL);
++	t_stop();
++
++	t_kept_start(0);
++	t_ploam(PON_PLOAM_STATE_O1);
++	fake_timer_fire(onu->session_retry);
++	CHECK_EQ(fake.n_dev_set, 1);
++	t_reason("provisioning");
++	t_stop();
++}
++
++static void test_session_retry_refused(void)
++{
++	t_kept_start(0);
++	fake.fail_next[FAKE_OP_DEV_SET] = -EIO;
++	fake_timer_fire(onu->session_retry);
++	CHECK_EQ(fake.n_dev_set, 1);
++	CHECK_EQ(fake_timer_ms(onu->session_retry), OMCID_SESSION_WINDOW_MS);
++	t_reason("session-retry");
++	fake_timer_fire(onu->session_retry);
++	CHECK_EQ(fake.n_dev_set, 3);
++	t_reason("provisioning");
++	t_stop();
++}
++
++static void test_session_kept_write(void)
++{
++	t_kept_start(0);
++	fake_timer_fire(onu->apply.run);
++	t_lab_replay(lab_requests, 1);
++	CHECK(onu->apply.provisioning);
++	CHECK(!onu->apply.settling);
++	fake_timer_fire(onu->apply.quiet_timer);
++	t_reason("session-retry");
++	t_ploam(PON_PLOAM_STATE_O1);
++	t_ploam(PON_PLOAM_STATE_O5);
++	t_lab_replay(lab_requests, 1);
++	CHECK(onu->apply.settling);
++	fake_timer_fire(onu->apply.quiet_timer);
++	t_reason(NULL);
++	t_stop();
++
++	t_kept_start(0);
++	t_dev_gone();
++	CHECK(!onu->session_kept);
++	t_reason("provisioning");
++	t_stop();
++}
++
++static void test_session_retry_link_loss(void)
++{
++	t_kept_start(0);
++	t_ploam(PON_PLOAM_STATE_O1);
++	t_ploam(PON_PLOAM_STATE_O5);
++	fake.fail_next[FAKE_OP_DEV_SET] = -EIO;
++	fake_timer_fire(onu->session_retry);
++	CHECK(!onu->session_kept);
++	t_reason("session-retry");
++	t_lab_replay(lab_requests, 1);
++	CHECK(onu->apply.settling);
++	fake_timer_fire(onu->apply.quiet_timer);
++	t_reason(NULL);
++	t_stop();
++}
++
++static void test_session_retry_identity(void)
++{
++	unsigned int errors;
++
++	t_kept_start(0);
++	fake.fail_skip[FAKE_OP_DEV_SET] = 1;
++	fake.fail_next[FAKE_OP_DEV_SET] = -EIO;
++	errors = fake_backend.logs[LOG_ERR];
++	fake_timer_fire(onu->session_retry);
++	CHECK_EQ(fake.n_dev_set, 2);
++	fake.fail_always[FAKE_OP_DEV_SET] = -EIO;
++	fake_timer_fire(onu->session_retry);
++	fake_timer_fire(onu->session_retry);
++	fake.fail_always[FAKE_OP_DEV_SET] = 0;
++	CHECK_EQ(fake_backend.logs[LOG_ERR], errors + 1);
++	CHECK(!fake_log_has("the kernel takes the identity again"));
++	CHECK(!fake.link_enabled);
++	CHECK(!onu->session_waits);
++	CHECK(fake_timer_armed(onu->session_retry));
++	CHECK_EQ(fake_timer_ms(onu->session_retry), OMCID_IDENTITY_RETRY_MS);
++	fake_timer_fire(onu->session_retry);
++	CHECK_EQ(fake.n_dev_set, 3);
++	CHECK(fake.link_enabled);
++	CHECK(fake_log_has("the kernel takes the identity again"));
++	CHECK(!onu->identity_refused);
++	CHECK_EQ(onu->session_ends, 1);
++	t_reason("provisioning");
++	t_stop();
++}
++
++static void test_session_dump_fails(void)
++{
++	t_session_start(PON_PLOAM_STATE_O5, 1);
++	unlink(OMCID_SESSION_RECORD);
++	fake.fail_skip[FAKE_OP_DEV_DUMP] = 1;
++	fake.fail_next[FAKE_OP_DEV_DUMP] = -EIO;
++	CHECK_EQ(omcid_start(onu, "omci", 0, -1), 0);
++	CHECK_EQ(fake.refusals, 1);
++	CHECK_EQ(fake.n_dev_set, 2);
++	CHECK_EQ(onu->session_ends, 1);
++	CHECK(!onu->session_kept);
++	t_reason("provisioning");
++	t_stop();
++
++	t_record_write(OMCID_SESSION_ENDS_MAX, 0);
++	t_session_start(PON_PLOAM_STATE_O5, 1);
++	fake.fail_skip[FAKE_OP_DEV_DUMP] = 1;
++	fake.fail_next[FAKE_OP_DEV_DUMP] = -EIO;
++	CHECK_EQ(omcid_start(onu, "omci", 0, -1), 0);
++	CHECK_EQ(fake.refusals, 1);
++	CHECK(onu->session_kept);
++	t_reason("session-retry");
++	t_stop();
++}
++
++static void test_session_stop_refused(void)
++{
++	t_session_start(PON_PLOAM_STATE_O5, 1);
++	unlink(OMCID_SESSION_RECORD);
++	fake.fail_next[FAKE_OP_DEV_SET] = -EIO;
++	CHECK_EQ(omcid_start(onu, "omci", 0, -1), 0);
++	CHECK(onu->session_kept);
++	CHECK_EQ(fake_timer_ms(onu->session_retry), OMCID_SESSION_WINDOW_MS);
++	t_reason("session-retry");
++	t_stop();
++}
++
+ static void test_session_no_record(void)
+ {
+ 	unlink(OMCID_SESSION_RECORD);
+@@ -1535,6 +1752,10 @@ static void test_session_no_record(void)
+ 	CHECK_EQ(fake.n_dev_set, 1);
+ 	CHECK(onu->session_kept);
+ 	CHECK_EQ(fake_backend.logs[LOG_ERR], 1);
++	CHECK_EQ(fake_timer_ms(onu->session_retry), OMCID_SESSION_WINDOW_MS);
++	fake_timer_fire(onu->session_retry);
++	CHECK_EQ(fake.n_dev_set, 3);
++	t_reason("provisioning");
+ 	t_stop();
+ 	rmdir(OMCID_SESSION_RECORD);
+ }
+@@ -2378,6 +2599,15 @@ int main(void)
+ 	test_session_absent();
+ 	test_session_disabled();
+ 	test_session_crash_loop();
++	test_session_retry();
++	test_session_retry_opens();
++	test_session_retry_late();
++	test_session_retry_refused();
++	test_session_kept_write();
++	test_session_retry_link_loss();
++	test_session_retry_identity();
++	test_session_dump_fails();
++	test_session_stop_refused();
+ 	test_session_no_record();
+ 	test_bit_errors_status();
+ 	test_scheds_software_status();

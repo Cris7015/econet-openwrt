@@ -1,0 +1,1535 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 18:46:44 +0100
+Subject: [PATCH] omcid: keep the subscriber side closed until the first
+ provisioning
+
+omcid keeps no MIB over a restart. A lock of the OLT (ITU-T G.988 clause
+A.1.6) is gone from its MIB then, and the first run in O5 replaced the
+drop filters of the lock with pass filters. The GEM ports and the mapper
+rules of the earlier instance still exist at that point, so traffic
+passed until the OLT had provisioned the lock again.
+
+Close the subscriber side at the start, before the OLT session ends: the
+PON data interface gets the two drop filters of a lock, and the kernel
+gets the offload block. The filters of the earlier instance on this
+interface go at once, after the drop is in place. The GEM ports,
+the mapper rules and the filters of the subscriber ports stay until the
+MIB reset, as before.
+
+Open it at the end of the first settle after the first write of the OLT:
+a MIB reset, Create, Set or Delete. A settle ends 1 s after the last PDU,
+at most 30 s after its start. An OLT that uploads the MIB and writes only
+the differences needs no MIB reset (ITU-T G.988 clause I.1.3.2); it reads
+the unlocked default of the administrative state, so its lock comes with
+the same writes. The MIB decides from then on, so a lock keeps the same
+filters and the block without a gap. Reads and the MIB upload do not count.
+An OLT that writes nothing has provisioned no service, so the side stays
+closed.
+
+A first write without a MIB reset does not allow the deletes of objects of
+the earlier instance; only a MIB reset does, as before. A MIB reset during
+the settle starts it again.
+
+A settle that ends while the link is down proves nothing; it goes on when
+the ONU is back in O5, with a new time limit.
+
+The status shows the state as closed. A PON device that comes back while
+the subscriber side is closed gets the filters and the block again.
+
+The close is a run of the reconciler with the closed flag. While the flag
+is set, each run first brings the filters of the data interface and the
+offload block to that state: a held run, a run in a settle, and a run with
+the link down. The first run after a MIB reset would else touch no filter.
+If the filters fail, the run applies nothing else and is repeated. The settle
+does not end before the filters are in place, and gets a new time limit
+then. The status reports close_failed until then.
+
+Each run deletes the filters of omcid on the data interface that are not
+desired, whichever instance installed them. A drop of the earlier instance
+can therefore not outlive the opening.
+
+The drop has a priority of its own, before every other filter of its
+chain. The kernel refuses a second flower filter with the same priority
+and the same match, so a drop at the priority of the catch-all can only go
+in after the catch-all is gone. In between, and after a refused drop, the
+interface would have no last filter: tc then passes each frame, and the
+mapper rules of the kernel still give it a GEM port. Now the drop goes in
+first and the other filters go after it. If the kernel refuses the drop,
+omcid deletes nothing. The way back is the same: the filters go in behind
+the drop, and the drop goes last. A lock of the OLT uses the same filters.
+
+A PON device without a data interface counts as a failed close.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/README.md           |  13 +
+ omcid/apply/apply.c       | 246 +++++++++++----
+ omcid/apply/apply.h       |  11 +-
+ omcid/apply/tcrules.c     |  26 +-
+ omcid/apply/tcrules.h     |   1 +
+ omcid/main.c              |   5 +-
+ omcid/status.c            |   5 +-
+ omcid/test/fake_kernel.c  |  15 +-
+ omcid/test/fake_kernel.h  |   3 +
+ omcid/test/test_model.c   |  42 ++-
+ omcid/test/test_runtime.c | 623 +++++++++++++++++++++++++++++++++++++-
+ 11 files changed, 896 insertions(+), 94 deletions(-)
+
+diff --git a/omcid/README.md b/omcid/README.md
+index 882eb53..0965f06 100644
+--- a/omcid/README.md
++++ b/omcid/README.md
+@@ -1053,6 +1053,19 @@ their circuit packs locks the service. `offload_block` in the `apply` table of
+ requests the kernel refused; the drop filters stand all the same, and each later
+ run asks again. The kernel ends the block when omcid stops.
+ 
++omcid keeps no MIB over a restart, so at its start it does not know whether the
++OLT locks the service. It closes the subscriber side: `pon0` drops all frames in
++both directions, and the offload block is set. The first write of the OLT, a MIB
++reset, Create, Set or Delete, starts a settle. The end of that settle in O5 opens
++the subscriber side, unless the MIB holds a lock then. `closed` in the `apply`
++table of `status` tells. `close_failed` is true as long as the drop filters are not
++in place. omcid then tries again and applies nothing else, and the subscriber side
++does not open before the filters were in place. An ONU without an OLT stays closed,
++and so does one whose
++OLT writes nothing: it has no service either. The OMCI channel and the GEM network devices of the IP hosts do
++not go through these filters. A router on the ONU that uses `pon0` as its uplink is
++on the subscriber side.
++
+ omcid logs a request of the OLT that it refuses as a warning, with the
+ result, the message type, the class and the instance, for example
+ `OMCI request refused, instance exists: create MAC bridge port
+diff --git a/omcid/apply/apply.c b/omcid/apply/apply.c
+index 6401f33..470a620 100644
+--- a/omcid/apply/apply.c
++++ b/omcid/apply/apply.c
+@@ -978,10 +978,22 @@ static int uni_modes(struct omcid *onu)
+ }
+ 
+ static int filters_commit(struct omcid *onu, unsigned int ifindex,
+-			  struct tc_filters *fs, struct oa_tc_observed *tc);
++			  struct tc_filters *fs, struct oa_tc_observed *tc,
++			  bool stale_delete);
+ static bool filter_observed(struct oa_tc_observed *tc,
+ 			    const struct oa_filter *filter);
+ 
++static int clsact_add(struct omcid *onu, unsigned int ifindex,
++		      const char *what)
++{
++	if (oa_tc_clsact(&onu->rtnl, ifindex)) {
++		fail_tc(onu, what);
++		return 1;
++	}
++	onu->apply.stats.tc_replaces++;
++	return 0;
++}
++
+ /**
+  * ports_tc - the filters of the subscriber ports and GEM network devices
+  * @onu: the daemon
+@@ -1012,15 +1024,12 @@ static int ports_tc(struct omcid *onu)
+ 			errors++;
+ 			continue;
+ 		}
+-		if (!tc->clsact) {
+-			if (oa_tc_clsact(&onu->rtnl, link->ifindex)) {
+-				fail_tc(onu, dev->name);
+-				errors++;
+-				continue;
+-			}
+-			apply->stats.tc_replaces++;
++		if (!tc->clsact && clsact_add(onu, link->ifindex, dev->name)) {
++			errors++;
++			continue;
+ 		}
+-		errors += filters_commit(onu, link->ifindex, &dev->filters, tc);
++		errors += filters_commit(onu, link->ifindex, &dev->filters, tc,
++					 apply->armed);
+ 	}
+ 	for (i = 0; i < onu->cfg.n_uni; i++) {
+ 		const struct oa_link *link =
+@@ -1031,7 +1040,8 @@ static int ports_tc(struct omcid *onu)
+ 			continue;
+ 		if (oa_tc_observe(&onu->rtnl, link->ifindex, tc) || !tc->clsact)
+ 			continue;
+-		errors += filters_commit(onu, link->ifindex, &no_filters, tc);
++		errors += filters_commit(onu, link->ifindex, &no_filters, tc,
++					 apply->armed);
+ 	}
+ 	return errors;
+ }
+@@ -1663,24 +1673,8 @@ static int filter_delete(struct omcid *onu, unsigned int ifindex,
+ 	return 0;
+ }
+ 
+-/**
+- * filters_commit - bring the filters of one device to the desired set
+- * @onu: the daemon
+- * @ifindex: the device
+- * @fs: the desired filters
+- * @tc: the tc state the dump reported for the device
+- *
+- * A filter at a position the desired set uses is replaced whatever
+- * installed it, unless it is a desired filter with the cookie of omcid:
+- * one priority can hold many desired filters; a replace of one of them
+- * leaves the others in place. Another filter goes when it carries
+- * the cookie of omcid and this process installed it, or once the MIB
+- * reset armed the deletes.
+- *
+- * Return: the number of failed operations.
+- */
+-static int filters_commit(struct omcid *onu, unsigned int ifindex,
+-			  struct tc_filters *fs, struct oa_tc_observed *tc)
++static int filters_install(struct omcid *onu, unsigned int ifindex,
++			   struct tc_filters *fs, struct oa_tc_observed *tc)
+ {
+ 	struct apply *apply = &onu->apply;
+ 	unsigned int i, j;
+@@ -1715,19 +1709,74 @@ static int filters_commit(struct omcid *onu, unsigned int ifindex,
+ 		filter_mine_add(apply, ifindex, filter);
+ 	}
+ 
++	return errors;
++}
++
++static int filters_prune(struct omcid *onu, unsigned int ifindex,
++			 struct tc_filters *fs, struct oa_tc_observed *tc,
++			 bool stale_delete)
++{
++	unsigned int i;
++	int errors = 0;
++
+ 	for (i = 0; i < tc->n_filters; i++) {
+ 		struct oa_filter_seen *seen = &tc->filters[i];
+ 
+ 		if (!seen->handle || !filter_seen_omcid(seen) ||
+ 		    filter_desired(fs, seen))
+ 			continue;
+-		if (!apply->armed && !filter_is_mine(apply, ifindex, seen))
++		if (!stale_delete && !filter_is_mine(&onu->apply, ifindex, seen))
+ 			continue;
+ 		errors += filter_delete(onu, ifindex, seen);
+ 	}
+ 	return errors;
+ }
+ 
++/**
++ * filters_commit - bring the filters of one device to the desired set
++ * @onu: the daemon
++ * @ifindex: the device
++ * @fs: the desired filters
++ * @tc: the tc state the dump reported for the device
++ * @stale_delete: delete the filters of omcid that another process installed
++ *
++ * A filter at a position the desired set uses is replaced whatever
++ * installed it, unless it is a desired filter with the cookie of omcid:
++ * one priority can hold many desired filters; a replace of one of them
++ * leaves the others in place. Another filter goes when it carries
++ * the cookie of omcid and this process installed it, or with
++ * @stale_delete.
++ *
++ * Return: the number of failed operations.
++ */
++static int filters_commit(struct omcid *onu, unsigned int ifindex,
++			  struct tc_filters *fs, struct oa_tc_observed *tc,
++			  bool stale_delete)
++{
++	int errors = filters_install(onu, ifindex, fs, tc);
++
++	return errors + filters_prune(onu, ifindex, fs, tc, stale_delete);
++}
++
++static int pon_filters_commit(struct omcid *onu)
++{
++	struct apply *apply = &onu->apply;
++	struct oa_tc_observed *tc = &apply->observed.tc;
++	unsigned int ifindex = onu->pon.caps.ifindex;
++	int errors;
++
++	if (!ifindex) {
++		fail_text(onu, "close", "the PON device has no data interface");
++		return 1;
++	}
++	if (!tc->clsact && clsact_add(onu, ifindex, "clsact"))
++		return 1;
++	errors = filters_install(onu, ifindex, &apply->filters, tc);
++	if (errors && apply->desired.veip_locked)
++		return errors;
++	return errors + filters_prune(onu, ifindex, &apply->filters, tc, true);
++}
++
+ /**
+  * commit_tc - bring the tc state of the data interface to the desired one
+  * @onu: the daemon
+@@ -1737,9 +1786,8 @@ static int filters_commit(struct omcid *onu, unsigned int ifindex,
+  * fq_codel when this process installed it, or once the MIB reset armed
+  * the deletes. A T-CONT the current run set gets its scheduler again. A
+  * stale filter at a position the desired set uses would classify beside
+- * the wanted one, so it goes whatever created it; a filter with the cookie
+- * of omcid at a position nothing uses goes when this process installed it,
+- * or once the MIB reset armed the deletes. The scheduler of a T-CONT at an
++ * the wanted one, so it goes whatever created it; so does a filter with the
++ * cookie of omcid at a position nothing uses. The scheduler of a T-CONT at an
+  * index of MODEL_TCONT_MAX or above is left alone.
+  *
+  * Return: the number of failed operations.
+@@ -1763,13 +1811,6 @@ static int commit_tc(struct omcid *onu)
+ 		}
+ 		apply->stats.tc_replaces++;
+ 	}
+-	if (!tc->clsact) {
+-		if (oa_tc_clsact(&onu->rtnl, ifindex)) {
+-			fail_tc(onu, "clsact");
+-			return 1;
+-		}
+-		apply->stats.tc_replaces++;
+-	}
+ 
+ 	for (i = 0; i < tc->n_qdiscs; i++) {
+ 		const struct oa_qdisc_seen *qdisc = &tc->qdiscs[i];
+@@ -1808,7 +1849,7 @@ static int commit_tc(struct omcid *onu)
+ 		apply->sched_mine[index] = true;
+ 	}
+ 
+-	return errors + filters_commit(onu, ifindex, &apply->filters, tc);
++	return errors + pon_filters_commit(onu);
+ }
+ 
+ /**
+@@ -2149,6 +2190,13 @@ static void audit_cb(void *priv)
+ 	ob_timer_set(onu->apply.audit, APPLY_AUDIT_MS);
+ }
+ 
++static void settle_restart(struct apply *apply)
++{
++	apply->provisioning = false;
++	ob_timer_cancel(apply->quiet_timer);
++	ob_timer_set(apply->cap_timer, APPLY_SETTLE_MAX_MS);
++}
++
+ static void offload_block_commit(struct omcid *onu)
+ {
+ 	struct apply *apply = &onu->apply;
+@@ -2171,13 +2219,58 @@ static void offload_block_commit(struct omcid *onu)
+ 	apply->offload_block_failed = true;
+ }
+ 
++/**
++ * apply_desired_build - build the desired state from the MIB
++ * @onu: the daemon
++ */
++void apply_desired_build(struct omcid *onu)
++{
++	struct apply *apply = &onu->apply;
++
++	model_build(&onu->omci.mib, &onu->cfg, onu->omci.tc_layer,
++		    &apply->desired);
++	if (apply->closed)
++		apply->desired.veip_locked = true;
++}
++
++static int close_commit(struct omcid *onu)
++{
++	struct apply *apply = &onu->apply;
++	int errors = pon_filters_commit(onu);
++
++	offload_block_commit(onu);
++	if (errors) {
++		apply->close_failed = true;
++		return errors;
++	}
++	if (!apply->close_failed)
++		return 0;
++	apply->close_failed = false;
++	LOG_N("apply: the subscriber side is closed until the OLT provisioned the ONU");
++	if (apply->settling)
++		settle_restart(apply);
++	return 0;
++}
++
++/**
++ * apply_close - stop the subscriber traffic until the OLT provisioned the ONU
++ * @onu: the daemon
++ */
++void apply_close(struct omcid *onu)
++{
++	onu->apply.closed = true;
++	onu->apply.close_failed = true;
++	apply_run(onu);
++}
++
+ /**
+  * apply_run - reconcile once
+  * @onu: the daemon
+  *
+  * Held while the ONU is not operational, and while the OLT changes the MIB
+- * without a MIB reset (apply_activity()). Deletes go first in dependency order,
+- * then creates. While the OLT provisions again after a MIB reset, only the
++ * without a MIB reset (apply_activity()), except for the drop filters and the
++ * offload block of a closed subscriber side. Deletes go first in dependency
++ * order, then creates. While the OLT provisions again after a MIB reset, only the
+  * T-CONTs, the GEM ports, the GEM and gem-mapper network devices and the
+  * mapper rules that are missing are created; the deletes, the traffic
+  * control, the port settings, the network set and the report of what is left
+@@ -2191,28 +2284,31 @@ static void offload_block_commit(struct omcid *onu)
+ int apply_run(struct omcid *onu)
+ {
+ 	struct apply *apply = &onu->apply;
++	bool held = !onu->operational || change_waits(apply);
+ 	int errors;
+ 
+ 	apply->pending = false;
+-	if (!onu->operational || change_waits(apply)) {
++	if (held)
+ 		apply->stats.held++;
++	else
++		apply->stats.commits++;
++	if (held && !(apply->closed && onu->pon.caps.present))
+ 		return 0;
+-	}
+ 
+-	apply->stats.commits++;
+ 	apply->run_hash = APPLY_HASH_BASIS;
+-	model_build(&onu->omci.mib, &onu->cfg, onu->omci.tc_layer,
+-		    &apply->desired);
++	apply_desired_build(onu);
+ 	tcrules_compile(&apply->desired, &apply->filters);
+ 	tcrules_devices_compile(&apply->desired, &apply->plan);
+-	if (!apply->settling)
++	if (!apply->settling && !held)
+ 		limits_check(apply);
+ 	if (observe(onu)) {
+ 		errors = -1;
+ 		goto retry;
+ 	}
+ 
+-	errors = 0;
++	errors = apply->closed ? close_commit(onu) : 0;
++	if (held || errors)
++		goto done;
+ 	if (!apply->settling) {
+ 		errors = commit_links_delete(onu);
+ 		errors += commit_deletes(onu);
+@@ -2232,12 +2328,14 @@ int apply_run(struct omcid *onu)
+ 		offload_block_commit(onu);
+ 		network_publish(onu);
+ 	}
++
++done:
+ 	if (!errors) {
+ 		apply->retry_ms = 0;
+ 		apply->repeats = 0;
+ 		apply->quiet = false;
+ 		ob_timer_cancel(apply->retry);
+-		if (!apply->settling)
++		if (!apply->settling && !held)
+ 			apply_audit(onu);
+ 		return 0;
+ 	}
+@@ -2279,6 +2377,11 @@ void apply_schedule(struct omcid *onu)
+ 	ob_timer_set(apply->run, APPLY_DEBOUNCE_MS);
+ }
+ 
++static const char *settle_cause(const struct apply *apply)
++{
++	return apply->armed ? "the MIB reset" : "the first write of the OLT";
++}
++
+ /**
+  * quiet_end - end the wait for the OLT and reconcile in full
+  * @onu: the daemon
+@@ -2288,8 +2391,15 @@ static void quiet_end(struct omcid *onu, const char *why)
+ {
+ 	struct apply *apply = &onu->apply;
+ 
++	if (apply->closed && apply->settling &&
++	    (!onu->operational || apply->close_failed))
++		return;
+ 	if (apply->settling)
+-		LOG_N("apply: settled after the MIB reset, %s", why);
++		LOG_N("apply: settled after %s, %s", settle_cause(apply), why);
++	if (apply->closed && apply->settling) {
++		LOG_N("apply: the first provisioning ended, the MIB decides on the subscriber side");
++		apply->closed = false;
++	}
+ 	apply->settling = false;
+ 	apply->provisioning = false;
+ 	ob_timer_cancel(apply->quiet_timer);
+@@ -2320,6 +2430,17 @@ static void cap_cb(void *priv)
+ 	quiet_end(priv, "at the time limit");
+ }
+ 
++static void settle_begin(struct omcid *onu)
++{
++	struct apply *apply = &onu->apply;
++
++	apply->settling = true;
++	apply->scheds_software = 0;
++	apply->stats.settles++;
++	settle_restart(apply);
++	LOG_N("apply: settling after %s", settle_cause(apply));
++}
++
+ /**
+  * apply_arm - allow deletes of objects this process did not create
+  * @onu: the daemon
+@@ -2332,17 +2453,22 @@ static void cap_cb(void *priv)
+  * after the reset at the latest.
+  */
+ void apply_arm(struct omcid *onu)
++{
++	onu->apply.armed = true;
++	settle_begin(onu);
++	apply_schedule(onu);
++}
++
++/**
++ * apply_resume - reconcile once the ONU is operational
++ * @onu: the daemon
++ */
++void apply_resume(struct omcid *onu)
+ {
+ 	struct apply *apply = &onu->apply;
+ 
+-	apply->armed = true;
+-	apply->settling = true;
+-	apply->provisioning = false;
+-	apply->scheds_software = 0;
+-	apply->stats.settles++;
+-	ob_timer_cancel(apply->quiet_timer);
+-	ob_timer_set(apply->cap_timer, APPLY_SETTLE_MAX_MS);
+-	LOG_N("apply: settling after the MIB reset");
++	if (apply->closed && apply->settling)
++		settle_restart(apply);
+ 	apply_schedule(onu);
+ }
+ 
+@@ -2361,6 +2487,8 @@ void apply_activity(struct omcid *onu, bool mib_changed)
+ {
+ 	struct apply *apply = &onu->apply;
+ 
++	if (mib_changed && apply->closed && !apply->settling)
++		settle_begin(onu);
+ 	if (!mib_changed && !apply->provisioning)
+ 		return;
+ 	if (!apply->provisioning && !apply->settling)
+diff --git a/omcid/apply/apply.h b/omcid/apply/apply.h
+index 034d8ad..48e2600 100644
+--- a/omcid/apply/apply.h
++++ b/omcid/apply/apply.h
+@@ -74,7 +74,7 @@ struct observed {
+  * @tc_deletes: the qdiscs and filters removed
+  * @link_creates: the GEM and gem-mapper network devices created
+  * @link_deletes: the GEM and gem-mapper network devices deleted
+- * @settles: the settles after a MIB reset
++ * @settles: the settles, see apply_arm() and apply_activity()
+  * @offload_block_failures: the refused requests of the offload block
+  */
+ struct apply_stats {
+@@ -179,11 +179,13 @@ struct apply_limits {
+  * @armed: the MIB reset allowed deletes of objects this process did not
+  *	   create
+  * @settling: the reconciler waits for the OLT to provision after a MIB
+- *	      reset
++ *	      reset, or after its first write since the start
+  * @provisioning: the OLT changed the MIB and is not quiet yet
+  * @pending: a run is scheduled
+  * @offload_blocked: the kernel took the offload block of this process
+  * @offload_block_failed: the last request of the offload block was refused
++ * @closed: no provisioning of the OLT ended since the start
++ * @close_failed: the drop filters of @closed are not in place
+  * @last_error: the text of the last failure
+  */
+ struct apply {
+@@ -225,12 +227,17 @@ struct apply {
+ 	bool pending;
+ 	bool offload_blocked;
+ 	bool offload_block_failed;
++	bool closed;
++	bool close_failed;
+ 	char last_error[APPLY_ERR_MAX];
+ };
+ 
+ int apply_init(struct omcid *onu);
+ void apply_done(struct omcid *onu);
+ void apply_schedule(struct omcid *onu);
++void apply_close(struct omcid *onu);
++void apply_resume(struct omcid *onu);
++void apply_desired_build(struct omcid *onu);
+ void apply_arm(struct omcid *onu);
+ void apply_activity(struct omcid *onu, bool mib_changed);
+ int apply_run(struct omcid *onu);
+diff --git a/omcid/apply/tcrules.c b/omcid/apply/tcrules.c
+index 083b975..0b27da6 100644
+--- a/omcid/apply/tcrules.c
++++ b/omcid/apply/tcrules.c
+@@ -338,6 +338,17 @@ static void filter_drop_last(struct tc_filters *out)
+ 	out->n--;
+ }
+ 
++static void every_frame(struct tc_filters *out, uint8_t dir, uint8_t chain,
++			uint16_t prio, uint8_t control, uint8_t next_chain)
++{
++	struct oa_filter *tf = filter_new(out, dir, chain, prio);
++
++	if (!tf)
++		return;
++	tf->control = control;
++	tf->goto_chain = next_chain;
++}
++
+ /**
+  * catch_all - append a filter of the last priority that takes every frame
+  * @out: the filters
+@@ -349,12 +360,7 @@ static void filter_drop_last(struct tc_filters *out)
+ static void catch_all(struct tc_filters *out, uint8_t dir, uint8_t chain,
+ 		      uint8_t control, uint8_t next_chain)
+ {
+-	struct oa_filter *tf = filter_new(out, dir, chain, TC_PRIO_CATCH_ALL);
+-
+-	if (!tf)
+-		return;
+-	tf->control = control;
+-	tf->goto_chain = next_chain;
++	every_frame(out, dir, chain, TC_PRIO_CATCH_ALL, control, next_chain);
+ }
+ 
+ /**
+@@ -2406,7 +2412,7 @@ static void downstream_police_compile(struct tc_filters *out,
+ 				      const struct desired *des)
+ {
+ 	unsigned int i, variant;
+-	uint16_t prio = 1;
++	uint16_t prio = TC_PRIO_LOCK + 1;
+ 
+ 	for (i = 0; i < des->n_maps; i++) {
+ 		const struct model_map *map = &des->maps[i];
+@@ -2794,8 +2800,10 @@ void tcrules_compile(const struct desired *des, struct tc_filters *out)
+ 
+ 	memset(out, 0, sizeof(*out));
+ 	if (des->veip_locked) {
+-		catch_all(out, OA_EGRESS, TC_CHAIN_UNI, OA_CTL_DROP, 0);
+-		catch_all(out, OA_INGRESS, TC_CHAIN_DS_POLICE, OA_CTL_DROP, 0);
++		every_frame(out, OA_EGRESS, TC_CHAIN_UNI, TC_PRIO_LOCK,
++			    OA_CTL_DROP, 0);
++		every_frame(out, OA_INGRESS, TC_CHAIN_DS_POLICE, TC_PRIO_LOCK,
++			    OA_CTL_DROP, 0);
+ 		handles_set(out);
+ 		return;
+ 	}
+diff --git a/omcid/apply/tcrules.h b/omcid/apply/tcrules.h
+index 1779e17..826f7fb 100644
+--- a/omcid/apply/tcrules.h
++++ b/omcid/apply/tcrules.h
+@@ -20,6 +20,7 @@
+ #define TC_FILTER_MAX		512
+ #define TC_PRIO_CATCH_ALL	0xffff
+ #define TC_PRIO_DS_RULES	0x1000
++#define TC_PRIO_LOCK		0x0001
+ #define TC_PRIO_MCAST		0x0001
+ #define TC_PRIO_CONTROL		0x000c
+ #define TC_PRIO_RULES		0x0010
+diff --git a/omcid/main.c b/omcid/main.c
+index f692d6d..09f0498 100644
+--- a/omcid/main.c
++++ b/omcid/main.c
+@@ -278,7 +278,7 @@ static void operation_state_set(struct omcid *onu, bool up)
+ 	onu->operational = up;
+ 	onu->olt_heard = false;
+ 	if (up)
+-		apply_schedule(onu);
++		apply_resume(onu);
+ }
+ 
+ /**
+@@ -576,6 +576,8 @@ static void pon_device(struct omcid_pon *pon, bool present)
+ 	LOG_N("the PON device is back");
+ 	omcid_pon_dev_refresh(pon);
+ 	device_names_fill(onu);
++	if (onu->apply.closed)
++		apply_close(onu);
+ 	if (!onu->omcc_open)
+ 		omcc_reopen(onu);
+ 	omcid_identity_apply(onu);
+@@ -766,6 +768,7 @@ int omcid_start(struct omcid *onu, const char *package, unsigned int flags,
+ 	omcid_hooks_register(onu);
+ 	if (apply_init(onu))
+ 		return -1;
++	apply_close(onu);
+ 
+ 	if (omcc_open(&onu->omcc, &omcc_ops, onu, onu->pon.caps.dev_id))
+ 		return -1;
+diff --git a/omcid/status.c b/omcid/status.c
+index 6cfe332..edbc32c 100644
+--- a/omcid/status.c
++++ b/omcid/status.c
+@@ -152,6 +152,8 @@ static void stats_add(struct omcid *onu)
+ 	table = ob_msg_table_open(msg, "apply");
+ 	ob_msg_u8(msg, "armed", onu->apply.armed);
+ 	ob_msg_u8(msg, "settling", onu->apply.settling);
++	ob_msg_u8(msg, "closed", onu->apply.closed);
++	ob_msg_u8(msg, "close_failed", onu->apply.close_failed);
+ 	ob_msg_u64(msg, "commits", onu->apply.stats.commits);
+ 	ob_msg_u64(msg, "creates", onu->apply.stats.creates);
+ 	ob_msg_u64(msg, "deletes", onu->apply.stats.deletes);
+@@ -726,8 +728,7 @@ static int audit_cb(void *priv, const struct ob_req *req, struct ob_msg *reply)
+ 	struct omcid *onu = priv;
+ 	int mismatches;
+ 
+-	model_build(&onu->omci.mib, &onu->cfg, onu->omci.tc_layer,
+-		    &onu->apply.desired);
++	apply_desired_build(onu);
+ 	mismatches = apply_audit(onu);
+ 	if (mismatches < 0)
+ 		return mismatches;
+diff --git a/omcid/test/fake_kernel.c b/omcid/test/fake_kernel.c
+index f4e30cd..5d49fb7 100644
+--- a/omcid/test/fake_kernel.c
++++ b/omcid/test/fake_kernel.c
+@@ -35,14 +35,16 @@ static void log_add(const char *fmt, ...)
+  * injected - the failure a test planted for an operation
+  * @op: the operation
+  *
+- * Return: 0, the error of fake.fail_always, or that of fake.fail_next,
+- * which is then cleared. A planted failure counts as a refusal.
++ * Return: 0, the error of fake.fail_always, or that of fake.fail_next after
++ * fake.fail_skip calls, which is then cleared. A planted failure counts as a refusal.
+  */
+ static int injected(enum fake_op op)
+ {
+ 	int err = fake.fail_always[op];
+ 
+-	if (!err) {
++	if (!err && fake.fail_skip[op]) {
++		fake.fail_skip[op]--;
++	} else if (!err) {
+ 		err = fake.fail_next[op];
+ 		fake.fail_next[op] = 0;
+ 	}
+@@ -1389,16 +1391,19 @@ static int filter_cookie_set(struct oa_filter_seen *entry,
+  * A filter with the same direction, chain, priority and handle stays and
+  * takes the cookie of @filter.
+  *
+- * Return: 0, -ENODEV without a clsact qdisc, or -ENOSPC when the filters
+- * do not fit.
++ * Return: 0, the injected error, -ENODEV without a clsact qdisc, or -ENOSPC
++ * when the filters do not fit.
+  */
+ int oa_tc_filter_replace(struct pon_nl *nl, unsigned int ifindex,
+ 			 const struct oa_filter *filter)
+ {
+ 	struct fake_tc *tc = tc_of(ifindex);
++	int err = injected(FAKE_OP_FILTER_REPLACE);
+ 	struct oa_filter_seen *entry;
+ 	unsigned int i;
+ 
++	if (err)
++		return err;
+ 	if (!tc || !tc->clsact)
+ 		return refuse(nl, -ENODEV);
+ 	for (i = 0; i < tc->n_filters; i++) {
+diff --git a/omcid/test/fake_kernel.h b/omcid/test/fake_kernel.h
+index b6e29f5..31923cb 100644
+--- a/omcid/test/fake_kernel.h
++++ b/omcid/test/fake_kernel.h
+@@ -38,6 +38,7 @@
+  * @FAKE_OP_MAP_DUMP: pon_gem_map_dump()
+  * @FAKE_OP_LINKS_DUMP: oa_links_dump()
+  * @FAKE_OP_TC_OBSERVE: oa_tc_observe()
++ * @FAKE_OP_FILTER_REPLACE: oa_tc_filter_replace()
+  * @FAKE_OP_TCONT_SET: pon_tcont_set()
+  * @FAKE_OP_TCONT_DEL: pon_tcont_del()
+  * @FAKE_OP_GEM_NEW: pon_gem_new()
+@@ -53,6 +54,7 @@ enum fake_op {
+ 	FAKE_OP_MAP_DUMP,
+ 	FAKE_OP_LINKS_DUMP,
+ 	FAKE_OP_TC_OBSERVE,
++	FAKE_OP_FILTER_REPLACE,
+ 	FAKE_OP_TCONT_SET,
+ 	FAKE_OP_TCONT_DEL,
+ 	FAKE_OP_GEM_NEW,
+@@ -206,6 +208,7 @@ struct fake_kernel {
+ 	unsigned int n_log;
+ 	char log[FAKE_LOG][FAKE_LOG_LEN];
+ 	unsigned int refusals;
++	unsigned int fail_skip[FAKE_OP_COUNT];
+ 	int fail_next[FAKE_OP_COUNT];
+ 	int fail_always[FAKE_OP_COUNT];
+ 	bool offload_blocked;
+diff --git a/omcid/test/test_model.c b/omcid/test/test_model.c
+index 5dfe67d..305a267 100644
+--- a/omcid/test/test_model.c
++++ b/omcid/test/test_model.c
+@@ -3109,13 +3109,47 @@ static bool t_locked_pon(const struct desired *des)
+ 	const struct oa_filter *up, *down;
+ 
+ 	tcrules_compile(des, &fs);
+-	up = filter_at(&fs, OA_EGRESS, TC_CHAIN_UNI, TC_PRIO_CATCH_ALL);
+-	down = filter_at(&fs, OA_INGRESS, TC_CHAIN_DS_POLICE,
+-			 TC_PRIO_CATCH_ALL);
++	up = filter_at(&fs, OA_EGRESS, TC_CHAIN_UNI, TC_PRIO_LOCK);
++	down = filter_at(&fs, OA_INGRESS, TC_CHAIN_DS_POLICE, TC_PRIO_LOCK);
+ 	return fs.n == 2 && up && up->control == OA_CTL_DROP && down &&
+ 	       down->control == OA_CTL_DROP;
+ }
+ 
++static void t_catch_alls(void)
++{
++	static struct tc_filters fs;
++	struct desired des;
++	unsigned int i;
++
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	CHECK(!des.veip_locked);
++	tcrules_compile(&des, &fs);
++	for (i = 0; i < fs.n; i++)
++		CHECK(fs.f[i].chain || fs.f[i].prio != TC_PRIO_LOCK);
++	CHECK(filter_at(&fs, OA_EGRESS, TC_CHAIN_UNI, TC_PRIO_CATCH_ALL));
++	CHECK(filter_at(&fs, OA_INGRESS, TC_CHAIN_DS_POLICE,
++			TC_PRIO_CATCH_ALL));
++	des.uni_vlan.present = true;
++	des.uni_vlan.enhanced = true;
++	tcrules_compile(&des, &fs);
++	CHECK(filter_at(&fs, OA_EGRESS, TC_CHAIN_UNI, TC_PRIO_CATCH_ALL));
++	CHECK(filter_at(&fs, OA_INGRESS, TC_CHAIN_DS_POLICE,
++			TC_PRIO_CATCH_ALL));
++}
++
++static void test_catch_alls(void)
++{
++	mib_init(fx_mib);
++	t_catch_alls();
++	mib_clear(fx_mib);
++	mib_fill(SCHED_POLICY_STRICT);
++	t_catch_alls();
++	mib_clear(fx_mib);
++	sfu_fill();
++	t_catch_alls();
++	mib_clear(fx_mib);
++}
++
+ /**
+  * test_admin_lock - administrative locks stop user traffic
+  *
+@@ -3691,6 +3725,7 @@ static void test_police_per_gem(void)
+ 		    fs.f[i].prio == TC_PRIO_CATCH_ALL)
+ 			continue;
+ 		rules++;
++		CHECK(fs.f[i].prio > TC_PRIO_LOCK);
+ 		CHECK_EQ(fs.f[i].goto_chain, TC_CHAIN_GEM_BASE);
+ 	}
+ 	CHECK_EQ(rules, 17);
+@@ -4747,6 +4782,7 @@ int main(void)
+ 	test_flood_limit();
+ 	test_vlan_ignored();
+ 	test_mcast_package();
++	test_catch_alls();
+ 	test_admin_lock();
+ 	test_vlan_enhanced();
+ 	test_gem_td_downstream();
+diff --git a/omcid/test/test_runtime.c b/omcid/test/test_runtime.c
+index 610fb37..ad566df 100644
+--- a/omcid/test/test_runtime.c
++++ b/omcid/test/test_runtime.c
+@@ -38,6 +38,7 @@ static struct omcid *onu = &omcid;
+ 
+ static void t_dev_gone(void);
+ static void t_dev_new(uint32_t dev_id, const char *name);
++static void t_ploam(uint32_t ploam);
+ 
+ /**
+  * t_config - the configuration every daemon of this test starts with
+@@ -394,12 +395,21 @@ static void test_omcc_request(void)
+ 	t_stop();
+ }
+ 
++static void t_open_empty(void)
++{
++	t_olt_send(T_TCI - 1, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	fake_timer_fire(onu->apply.run);
++	fake_timer_fire(onu->apply.cap_timer);
++	CHECK(!onu->apply.closed);
++	CHECK(!onu->apply.settling);
++}
++
+ static void test_change_waits(void)
+ {
+ 	uint64_t commits;
+ 
+ 	t_start(PON_PLOAM_STATE_O5);
+-	fake_timer_fire(onu->apply.run);
++	t_open_empty();
+ 	commits = onu->apply.stats.commits;
+ 
+ 	t_olt_send(T_TCI, OMCI_MT_GET, T_CLASS_ONU_DATA, 0);
+@@ -527,12 +537,92 @@ static void t_lab_start(void)
+ 	CHECK_EQ(omcid_start(onu, "omci", 0, -1), 0);
+ }
+ 
++static bool t_pon_drops(void)
++{
++	struct oa_tc_observed seen;
++	struct tc_filters *fs = &onu->apply.filters;
++	unsigned int i, j, found = 0;
++
++	CHECK_EQ(oa_tc_observe(&onu->rtnl, onu->pon.caps.ifindex, &seen), 0);
++	for (i = 0; i < fs->n; i++) {
++		if (fs->f[i].control != OA_CTL_DROP || fs->f[i].chain)
++			return false;
++		for (j = 0; j < seen.n_filters; j++)
++			found += seen.filters[j].dir == fs->f[i].dir &&
++				 !seen.filters[j].chain &&
++				 seen.filters[j].cookie_len ==
++					 fs->f[i].cookie_len &&
++				 !memcmp(seen.filters[j].cookie,
++					 fs->f[i].cookie, fs->f[i].cookie_len);
++	}
++	return seen.n_filters == 2 && fs->n == 2 && found == 2;
++}
++
++static void t_closed_check(bool closed)
++{
++	const struct fake_field *field;
++	struct ob_msg reply;
++
++	CHECK_EQ(onu->apply.closed, closed);
++	CHECK_EQ(fake_method_call("status", NULL, &reply), 0);
++	field = fake_msg_find(&reply, "closed");
++	CHECK(field && field->value == closed);
++	if (!closed)
++		return;
++	CHECK(t_pon_drops());
++	CHECK(fake.offload_blocked);
++}
++
++static void t_close_failed(void)
++{
++	const struct fake_field *field;
++	struct ob_msg reply;
++
++	CHECK(!t_pon_drops());
++	CHECK_EQ(fake_method_call("status", NULL, &reply), 0);
++	field = fake_msg_find(&reply, "closed");
++	CHECK(field && field->value == 1);
++	field = fake_msg_find(&reply, "close_failed");
++	CHECK(field && field->value == 1);
++	CHECK(fake_timer_armed(onu->apply.retry));
++}
++
++static void t_open_check(void)
++{
++	t_closed_check(false);
++	CHECK(!onu->apply.desired.veip_locked);
++	CHECK(!t_pon_drops());
++	CHECK_EQ(t_egress_filters(), 37);
++	CHECK_EQ(fake_filter_count(onu->pon.caps.ifindex),
++		 onu->apply.filters.n);
++	CHECK(!fake.offload_blocked);
++	CHECK_EQ(apply_audit(onu), 0);
++}
++
++static void t_lab_dev(uint32_t ploam)
++{
++	fake_reset();
++	t_dev(T_DEV_ID, ploam)->mode = PON_MODE_GPON;
++}
++
++static void t_restart(void)
++{
++	t_stop();
++	CHECK(!fake.offload_blocked);
++	fake.n_log = 0;
++	t_lab_start();
++	t_closed_check(true);
++	CHECK_EQ(fake_log_count("offload-block 1 1"), 1);
++	CHECK_EQ(fake_log_count("offload-block 1 0"), 0);
++}
++
+ static void t_lab_provision(const char *const *last)
+ {
+ 	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
+ 	t_lab_replay(lab_requests, ARRAY_SIZE(lab_requests));
+-	t_lab_replay(last, 1);
+-	CHECK_EQ(fake_log_count("offload-block"), 0);
++	if (last)
++		t_lab_replay(last, 1);
++	t_closed_check(true);
+ 	fake_timer_fire(onu->apply.quiet_timer);
+ }
+ 
+@@ -543,10 +633,10 @@ static void test_lab_lock(void)
+ 	const struct fake_field *field;
+ 	struct ob_msg reply;
+ 
+-	fake_reset();
+-	t_dev(T_DEV_ID, PON_PLOAM_STATE_O5)->mode = PON_MODE_GPON;
++	t_lab_dev(PON_PLOAM_STATE_O5);
+ 	t_lab_start();
+ 	t_lab_provision(lock);
++	t_closed_check(false);
+ 	CHECK(onu->apply.desired.veip_locked);
+ 	CHECK_EQ(onu->apply.filters.n, 2);
+ 	CHECK_EQ(fake_log_count("offload-block 1 1"), 1);
+@@ -557,17 +647,16 @@ static void test_lab_lock(void)
+ 	field = fake_msg_find(&reply, "offload_block_failures");
+ 	CHECK(field && field->value == 0);
+ 
+-	t_stop();
+-	CHECK(!fake.offload_blocked);
+-	fake.n_log = 0;
+-	t_lab_start();
++	t_restart();
+ 	CHECK(fake_timer_armed(onu->apply.run));
+ 	fake_timer_fire(onu->apply.run);
+-	CHECK(!onu->apply.desired.veip_locked);
+-	CHECK(!fake.offload_blocked);
++	t_closed_check(true);
+ 	t_lab_provision(lock);
++	t_closed_check(false);
++	CHECK(t_pon_drops());
+ 	CHECK(fake.offload_blocked);
+-	CHECK_EQ(fake_log_count("offload-block 1 1"), 1);
++	CHECK_EQ(fake_log_count("offload-block"), 1);
++	CHECK_EQ(fake_log_count("filter-"), 0);
+ 
+ 	t_dev_gone();
+ 	fake.offload_blocked = false;
+@@ -583,6 +672,492 @@ static void test_lab_lock(void)
+ 	t_stop();
+ }
+ 
++static void test_restart_opens(void)
++{
++	static const char *const lock[] = { "b748480a0149020180000100" };
++
++	t_lab_dev(PON_PLOAM_STATE_O5);
++	t_lab_start();
++	t_lab_provision(lock);
++	CHECK(t_pon_drops());
++
++	t_restart();
++	fake_timer_fire(onu->apply.run);
++	t_lab_provision(NULL);
++	t_open_check();
++	CHECK_EQ(fake_log_count("offload-block"), 2);
++	CHECK(fake_log_find("filter-add", 0) >= 0);
++	CHECK(fake_log_find("filter-",
++			    fake_log_find("offload-block 1 0", 0)) < 0);
++	t_stop();
++}
++
++static void test_restart_closes(void)
++{
++	struct ob_msg reply;
++	const struct fake_field *field;
++
++	t_lab_dev(PON_PLOAM_STATE_O5);
++	t_lab_start();
++	t_lab_provision(NULL);
++	t_open_check();
++
++	t_restart();
++	CHECK_EQ(fake.n_gems, 1);
++	CHECK_EQ(fake.n_maps, MODEL_PBITS);
++	fake_timer_fire(onu->apply.run);
++	t_closed_check(true);
++	CHECK_EQ(fake_method_call("audit", NULL, &reply), 0);
++	field = fake_msg_find(&reply, "mismatches");
++	CHECK(field && !field->value);
++	t_closed_check(true);
++	fake_timer_fire(onu->apply.audit);
++	CHECK(!fake_timer_armed(onu->apply.run));
++	CHECK_EQ(fake_log_count("gem-"), 0);
++	CHECK_EQ(fake_log_count("map-"), 0);
++	t_lab_provision(NULL);
++	t_open_check();
++	t_stop();
++}
++
++static void test_closed_no_olt(void)
++{
++	t_lab_dev(PON_PLOAM_STATE_O1);
++	t_lab_start();
++	CHECK(!onu->operational);
++	t_closed_check(true);
++	CHECK(!fake_timer_armed(onu->apply.run));
++	CHECK(!fake_timer_armed(onu->apply.cap_timer));
++	CHECK(!fake_timer_armed(onu->apply.quiet_timer));
++	fake_timer_fire(onu->apply.audit);
++	t_closed_check(true);
++	CHECK_EQ(fake_backend.logs[LOG_WARNING], 0);
++	CHECK(onu->omcc_open);
++	t_stop();
++}
++
++static void test_closed_bursts(void)
++{
++	static const char *const lock[] = { "b748480a0149020180000100" };
++	unsigned int half = ARRAY_SIZE(lab_requests) / 2;
++
++	t_lab_dev(PON_PLOAM_STATE_O5);
++	t_lab_start();
++	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	CHECK(!fake_timer_armed(onu->apply.quiet_timer));
++	t_lab_replay(lab_requests, half);
++	t_closed_check(true);
++	CHECK_EQ(fake_timer_ms(onu->apply.quiet_timer), APPLY_SETTLE_QUIET_MS);
++	t_lab_replay(lab_requests + half, ARRAY_SIZE(lab_requests) - half);
++	t_closed_check(true);
++	fake_timer_fire(onu->apply.quiet_timer);
++	t_open_check();
++
++	t_lab_replay(lock, 1);
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK(t_pon_drops());
++	CHECK(fake.offload_blocked);
++	t_stop();
++}
++
++static void test_closed_empty(void)
++{
++	t_lab_dev(PON_PLOAM_STATE_O5);
++	t_lab_start();
++	t_lab_provision(NULL);
++	t_restart();
++	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	fake_timer_fire(onu->apply.run);
++	t_closed_check(true);
++	CHECK_EQ(fake_timer_ms(onu->apply.cap_timer), APPLY_SETTLE_MAX_MS);
++	fake_timer_fire(onu->apply.cap_timer);
++	t_closed_check(false);
++	CHECK(!t_pon_drops());
++	CHECK(!fake.offload_blocked);
++	CHECK_EQ(fake.n_gems, 0);
++	CHECK_EQ(fake.n_maps, 0);
++	t_stop();
++}
++
++static void t_upload(void)
++{
++	unsigned int i;
++
++	t_olt_send(T_TCI, OMCI_MT_GET, T_CLASS_ONU_DATA, 0);
++	t_olt_send(T_TCI + 1, OMCI_MT_MIB_UPLOAD, T_CLASS_ONU_DATA, 0);
++	for (i = 0; i < 3; i++)
++		t_olt_send(T_TCI + 2 + i, OMCI_MT_MIB_UPLOAD_NEXT,
++			   T_CLASS_ONU_DATA, 0);
++	t_closed_check(true);
++}
++
++static void test_closed_reads(void)
++{
++	t_lab_dev(PON_PLOAM_STATE_O5);
++	t_lab_start();
++	fake_timer_fire(onu->apply.run);
++	t_upload();
++	CHECK_EQ(onu->omci.stats.failures, 0);
++	CHECK(!onu->apply.settling);
++	CHECK(!onu->apply.provisioning);
++	CHECK(!fake_timer_armed(onu->apply.quiet_timer));
++	CHECK(!fake_timer_armed(onu->apply.cap_timer));
++	fake_timer_fire(onu->apply.audit);
++	t_closed_check(true);
++	t_stop();
++}
++
++static void test_closed_upload(void)
++{
++	static const char *const lock[] = { "b748480a0149020180000100" };
++
++	t_lab_dev(PON_PLOAM_STATE_O5);
++	t_lab_start();
++	fake_timer_fire(onu->apply.run);
++	t_upload();
++	t_lab_replay(lab_requests, 1);
++	CHECK(onu->apply.settling);
++	CHECK(!onu->apply.armed);
++	CHECK_EQ(onu->apply.stats.settles, 1);
++	CHECK(fake_log_has("settling after the first write of the OLT"));
++	CHECK_EQ(fake_timer_ms(onu->apply.cap_timer), APPLY_SETTLE_MAX_MS);
++	CHECK_EQ(fake_timer_ms(onu->apply.quiet_timer), APPLY_SETTLE_QUIET_MS);
++	t_lab_replay(lab_requests + 1, ARRAY_SIZE(lab_requests) - 1);
++	CHECK_EQ(onu->apply.stats.settles, 1);
++	t_closed_check(true);
++	fake_timer_fire(onu->apply.quiet_timer);
++	t_open_check();
++	CHECK(!onu->apply.armed);
++	t_lab_replay(lab_requests, 1);
++	CHECK(!onu->apply.settling);
++	CHECK_EQ(fake_timer_ms(onu->apply.cap_timer), APPLY_CHANGE_MAX_MS);
++	t_stop();
++
++	fake.n_log = 0;
++	t_lab_start();
++	fake_timer_fire(onu->apply.run);
++	t_upload();
++	t_lab_replay(lab_requests, ARRAY_SIZE(lab_requests));
++	t_lab_replay(lock, 1);
++	t_closed_check(true);
++	fake_timer_fire(onu->apply.quiet_timer);
++	t_closed_check(false);
++	CHECK(t_pon_drops());
++	CHECK(fake.offload_blocked);
++	CHECK_EQ(fake_log_count("offload-block"), 1);
++
++	t_restart();
++	fake_timer_fire(onu->apply.run);
++	t_upload();
++	t_lab_replay(lab_requests, ARRAY_SIZE(lab_requests));
++	t_closed_check(true);
++	fake_timer_fire(onu->apply.quiet_timer);
++	t_open_check();
++	CHECK(!onu->apply.armed);
++	t_stop();
++}
++
++static void test_closed_write_cap(void)
++{
++	t_lab_dev(PON_PLOAM_STATE_O5);
++	t_lab_start();
++	t_lab_replay(lab_requests, ARRAY_SIZE(lab_requests));
++	t_closed_check(true);
++	fake_timer_fire(onu->apply.cap_timer);
++	t_open_check();
++	t_stop();
++}
++
++static void test_closed_write_reset(void)
++{
++	t_lab_dev(PON_PLOAM_STATE_O5);
++	t_lab_start();
++	t_lab_replay(lab_requests, 1);
++	CHECK(fake_timer_armed(onu->apply.quiet_timer));
++	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	CHECK(!fake_timer_armed(onu->apply.quiet_timer));
++	t_closed_check(true);
++	t_lab_provision(NULL);
++	t_open_check();
++	t_stop();
++}
++
++static void test_closed_link_loss(void)
++{
++	t_lab_dev(PON_PLOAM_STATE_O5);
++	t_lab_start();
++	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	t_lab_replay(lab_requests, 3);
++	t_ploam(PON_PLOAM_STATE_O1);
++	fake_timer_fire(onu->apply.quiet_timer);
++	t_closed_check(true);
++	fake_timer_fire(onu->apply.cap_timer);
++	t_closed_check(true);
++	CHECK(onu->apply.settling);
++
++	t_ploam(PON_PLOAM_STATE_O5);
++	CHECK(fake_timer_armed(onu->apply.cap_timer));
++	CHECK_EQ(fake_timer_ms(onu->apply.cap_timer), APPLY_SETTLE_MAX_MS);
++	CHECK(!onu->apply.provisioning);
++	fake_timer_fire(onu->apply.run);
++	t_closed_check(true);
++	t_lab_replay(lab_requests, 1);
++	CHECK(fake_timer_armed(onu->apply.quiet_timer));
++	t_ploam(PON_PLOAM_STATE_O1);
++	t_ploam(PON_PLOAM_STATE_O5);
++	CHECK(!fake_timer_armed(onu->apply.quiet_timer));
++	t_lab_provision(NULL);
++	t_open_check();
++
++	t_ploam(PON_PLOAM_STATE_O1);
++	t_ploam(PON_PLOAM_STATE_O5);
++	CHECK(!fake_timer_armed(onu->apply.cap_timer));
++	fake_timer_fire(onu->apply.run);
++	t_open_check();
++	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	t_ploam(PON_PLOAM_STATE_O1);
++	fake_timer_fire(onu->apply.cap_timer);
++	CHECK(!onu->apply.settling);
++	t_stop();
++}
++
++static void test_closed_device(void)
++{
++	t_lab_dev(PON_PLOAM_STATE_O5);
++	t_lab_start();
++	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	t_dev_gone();
++	fake.fail_always[FAKE_OP_TCONT_DUMP] = -ENODEV;
++	fake_timer_fire(onu->apply.run);
++	CHECK_EQ(fake.refusals, 0);
++	CHECK(!fake_timer_armed(onu->apply.retry));
++	fake.fail_always[FAKE_OP_TCONT_DUMP] = 0;
++	fake.offload_blocked = false;
++	fake.n_log = 0;
++	t_dev_new(T_DEV_ID + 1, "pon1");
++	t_closed_check(true);
++	CHECK_EQ(fake_log_count("offload-block 2 1"), 1);
++	t_stop();
++}
++
++static void test_closed_refused(void)
++{
++	t_lab_dev(PON_PLOAM_STATE_O5);
++	t_lab_start();
++	t_lab_provision(NULL);
++	t_stop();
++	fake.fail_next[FAKE_OP_TC_OBSERVE] = -EINVAL;
++	t_lab_start();
++	t_close_failed();
++	CHECK_EQ(fake_backend.logs[LOG_WARNING], 1);
++	fake_timer_fire(onu->apply.run);
++	t_closed_check(true);
++	CHECK(!fake_timer_armed(onu->apply.retry));
++	t_stop();
++}
++
++static void test_closed_refused_reset(void)
++{
++	t_lab_dev(PON_PLOAM_STATE_O5);
++	t_lab_start();
++	t_lab_provision(NULL);
++	t_stop();
++	fake.fail_next[FAKE_OP_TC_OBSERVE] = -EINVAL;
++	t_lab_start();
++	t_close_failed();
++	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	t_lab_replay(lab_requests, 1);
++	t_closed_check(true);
++	t_lab_provision(NULL);
++	t_open_check();
++	t_stop();
++}
++
++static void test_closed_refused_long(void)
++{
++	t_lab_dev(PON_PLOAM_STATE_O5);
++	t_lab_start();
++	t_lab_provision(NULL);
++	t_stop();
++	fake.fail_always[FAKE_OP_TC_OBSERVE] = -EINVAL;
++	t_lab_start();
++	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	t_lab_replay(lab_requests, ARRAY_SIZE(lab_requests));
++	fake.n_log = 0;
++	fake_timer_fire(onu->apply.quiet_timer);
++	fake_timer_fire(onu->apply.cap_timer);
++	CHECK(onu->apply.closed);
++	CHECK(onu->apply.settling);
++	CHECK_EQ(fake.n_log, 0);
++	fake.fail_always[FAKE_OP_TC_OBSERVE] = 0;
++	t_close_failed();
++	fake_timer_fire(onu->apply.retry);
++	t_closed_check(true);
++	CHECK(fake_timer_armed(onu->apply.cap_timer));
++	fake_timer_fire(onu->apply.cap_timer);
++	t_open_check();
++	t_stop();
++
++	t_lab_dev(PON_PLOAM_STATE_O1);
++	fake.fail_next[FAKE_OP_TC_OBSERVE] = -EINVAL;
++	t_lab_start();
++	t_close_failed();
++	fake_timer_fire(onu->apply.retry);
++	t_closed_check(true);
++	CHECK_EQ(onu->apply.stats.commits, 0);
++	t_stop();
++}
++
++static void test_closed_filter_refused(void)
++{
++	t_lab_dev(PON_PLOAM_STATE_O5);
++	fake.fail_always[FAKE_OP_FILTER_REPLACE] = -EINVAL;
++	t_lab_start();
++	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	t_lab_replay(lab_requests, ARRAY_SIZE(lab_requests));
++	fake_timer_fire(onu->apply.run);
++	t_close_failed();
++	CHECK_EQ(fake.n_gems, 0);
++	fake.fail_always[FAKE_OP_FILTER_REPLACE] = 0;
++	fake_timer_fire(onu->apply.retry);
++	t_closed_check(true);
++	CHECK(fake.n_gems > 0);
++	t_stop();
++}
++
++static void t_adds_first(unsigned int adds, unsigned int deletes)
++{
++	unsigned int i, first;
++
++	CHECK_EQ(fake_log_count("filter-add"), adds);
++	CHECK_EQ(fake_log_count("filter-del"), deletes);
++	for (first = 0; first < fake.n_log; first++) {
++		if (!strncmp(fake.log[first], "filter-del", 10))
++			break;
++	}
++	for (i = first; i < fake.n_log; i++)
++		CHECK(strncmp(fake.log[i], "filter-add", 10));
++}
++
++static void test_closed_order(void)
++{
++	unsigned int filters;
++
++	t_lab_dev(PON_PLOAM_STATE_O5);
++	t_lab_start();
++	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	t_lab_replay(lab_requests, ARRAY_SIZE(lab_requests));
++	fake.n_log = 0;
++	fake_timer_fire(onu->apply.quiet_timer);
++	filters = fake_filter_count(onu->pon.caps.ifindex);
++	t_adds_first(filters, 2);
++
++	t_restart();
++	t_adds_first(2, filters);
++	t_closed_check(true);
++	t_stop();
++}
++
++static void test_closed_drop_refused(void)
++{
++	unsigned int filters, skip;
++
++	for (skip = 0; skip < 2; skip++) {
++		t_lab_dev(PON_PLOAM_STATE_O5);
++		t_lab_start();
++		t_lab_provision(NULL);
++		filters = fake_filter_count(onu->pon.caps.ifindex);
++		t_stop();
++		fake.n_log = 0;
++		fake.fail_skip[FAKE_OP_FILTER_REPLACE] = skip;
++		fake.fail_next[FAKE_OP_FILTER_REPLACE] = -EINVAL;
++		if (!skip)
++			fake.fail_always[FAKE_OP_FILTER_REPLACE] = -EINVAL;
++		t_lab_start();
++		t_close_failed();
++		CHECK_EQ(fake_log_count("filter-del"), 0);
++		CHECK_EQ(fake_filter_count(onu->pon.caps.ifindex),
++			 filters + skip);
++		CHECK_EQ(fake.n_gems, 1);
++		fake.fail_always[FAKE_OP_FILTER_REPLACE] = 0;
++		fake.fail_next[FAKE_OP_FILTER_REPLACE] = 0;
++		fake_timer_fire(onu->apply.retry);
++		t_closed_check(true);
++		t_stop();
++	}
++}
++
++static void test_open_filter_refused(void)
++{
++	t_lab_dev(PON_PLOAM_STATE_O5);
++	t_lab_start();
++	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	t_lab_replay(lab_requests, ARRAY_SIZE(lab_requests));
++	fake.n_log = 0;
++	fake.fail_next[FAKE_OP_FILTER_REPLACE] = -EINVAL;
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK_EQ(fake_log_count("filter-del"), 2);
++	CHECK(fake_timer_armed(onu->apply.retry));
++	fake_timer_fire(onu->apply.retry);
++	t_open_check();
++	t_stop();
++}
++
++static void test_closed_no_interface(void)
++{
++	t_lab_dev(PON_PLOAM_STATE_O5);
++	fake.devs[0].has &= ~PON_DEV_F_IFINDEX;
++	t_lab_start();
++	CHECK(onu->apply.close_failed);
++	CHECK(strstr(onu->apply.last_error, "no data interface"));
++	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	fake_timer_fire(onu->apply.cap_timer);
++	CHECK(onu->apply.closed);
++	t_stop();
++}
++
++static void test_closed_held(void)
++{
++	uint64_t commits;
++
++	t_lab_dev(PON_PLOAM_STATE_O5);
++	t_lab_start();
++	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	t_lab_replay(lab_requests, ARRAY_SIZE(lab_requests));
++	t_ploam(PON_PLOAM_STATE_O1);
++	commits = onu->apply.stats.commits;
++	fake.n_gems = 0;
++	fake_timer_fire(onu->apply.run);
++	t_closed_check(true);
++	CHECK_EQ(fake.n_gems, 0);
++	CHECK_EQ(onu->apply.stats.commits, commits);
++	t_stop();
++}
++
++static void test_closed_uni(void)
++{
++	struct oa_filter_seen seen = {
++		.dir = OA_INGRESS,
++		.prio = TC_PRIO_CATCH_ALL,
++		.handle = 1,
++		.flower = true,
++	};
++	unsigned int lan;
++
++	t_start(PON_PLOAM_STATE_O5);
++	memcpy(seen.cookie, onu->apply.filters.f[0].cookie, OA_COOKIE_MAX);
++	seen.cookie_len = onu->apply.filters.f[0].cookie_len;
++	lan = fake_link_add("lan1", "");
++	CHECK_EQ(fake_filter_add(lan, &seen), 0);
++	fake_timer_fire(onu->apply.run);
++	t_closed_check(true);
++	CHECK(fake_filter_find(lan, &seen));
++	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	fake_timer_fire(onu->apply.cap_timer);
++	CHECK(!fake_filter_find(lan, &seen));
++	t_stop();
++}
++
+ /**
+  * test_audit_fails - the audit method answers an error for a failed dump
+  */
+@@ -855,7 +1430,7 @@ static void test_session_renew(void)
+ 		CHECK_EQ(fake.dev_set.enable, 1);
+ 		CHECK(!(fake.dev_set.has & PON_DEV_F_DISABLED));
+ 		CHECK(fake.link_enabled);
+-		CHECK_EQ(fake_backend.logs[LOG_NOTICE], 1);
++		CHECK_EQ(fake_backend.logs[LOG_NOTICE], 2);
+ 		CHECK(fake_log_has("<5>omcid started with an empty MIB in an OLT session"));
+ 		CHECK_EQ(onu->pon.caps.ploam, PON_PLOAM_STATE_O1);
+ 		CHECK(!onu->operational);
+@@ -1737,6 +2312,7 @@ static void test_omcc_change_waits(void)
+ 
+ 	t_omcc_start(PON_MODE_GPON, PON_PLOAM_STATE_O5,
+ 		     PON_DEV_F_OMCC | PON_DEV_F_OMCC_READY);
++	t_open_empty();
+ 	commits = onu->apply.stats.commits;
+ 	t_olt_send(T_TCI, OMCI_MT_CREATE, ME_CLASS_GEM_CTP, T_EXTRA_ME);
+ 	CHECK(onu->apply.provisioning);
+@@ -1771,6 +2347,27 @@ int main(void)
+ 	test_change_waits();
+ 	test_lab_offload();
+ 	test_lab_lock();
++	test_restart_opens();
++	test_restart_closes();
++	test_closed_no_olt();
++	test_closed_bursts();
++	test_closed_empty();
++	test_closed_reads();
++	test_closed_upload();
++	test_closed_write_cap();
++	test_closed_write_reset();
++	test_closed_link_loss();
++	test_closed_device();
++	test_closed_refused();
++	test_closed_refused_reset();
++	test_closed_refused_long();
++	test_closed_filter_refused();
++	test_closed_order();
++	test_closed_drop_refused();
++	test_open_filter_refused();
++	test_closed_no_interface();
++	test_closed_held();
++	test_closed_uni();
+ 	test_audit_fails();
+ 	test_iphost_status_fails();
+ 	test_ploam_mib_reset();

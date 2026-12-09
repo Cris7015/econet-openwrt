@@ -1,0 +1,421 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 15:00:14 +0100
+Subject: [PATCH] omcid: name the kinds of refused requests in the status
+
+The counter `failures` says how many requests of the OLT omcid refused,
+but not which. Only the log named them, and it rotates.
+
+The core already keeps each kind, a message type and an ME class, since
+the last MIB reset. Report these in the list `rejects` of the status,
+with the count and the result, the instance and the failed attributes
+of the last refusal. The list holds 32 kinds; `rejects_full` tells that
+a further kind had no room. The answers to the OLT do not change.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/README.md           |  16 ++++-
+ omcid/omci/actions.c      |  44 +++++++++----
+ omcid/omci/omci.h         |   8 +++
+ omcid/status.c            |  26 ++++++++
+ omcid/test/test_runtime.c | 133 ++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 212 insertions(+), 15 deletions(-)
+
+diff --git a/omcid/README.md b/omcid/README.md
+index 7cc61d3..7f7617f 100644
+--- a/omcid/README.md
++++ b/omcid/README.md
+@@ -1133,7 +1133,21 @@ configuration data (47), instance 0x0fff`. Each kind, a class and a
+ message type, is logged once after the start or the last MIB reset; a
+ repeat goes to the debug level with the number of times. Up to 32 kinds
+ are logged; one more warning then says that new kinds are not. The
+-counter `failures` of `status` counts every refusal.
++counter `failures` of `status` counts every refusal since the start.
++
++The list `rejects` in the table `omci` of `status` names these kinds, at
++most 32, since the start or the last MIB reset:
++
++| Field | Meaning |
++|---|---|
++| `message_type` | the message type, for example `set` |
++| `class`, `name` | the ME class |
++| `count` | the refusals of this kind |
++| `last_result` | the result of the last refusal |
++| `last_instance` | the instance of the last refusal |
++| `last_failed_mask` | the attributes that the last response names as failed or unsupported, 0x8000 for attribute 1; 0 when it names none |
++
++`rejects_full` is true when a further kind had no room in the list.
+ 
+ Events: `omci.omcc` when the OMCC goes up or down, and `omci.provision`
+ after a MIB change or a MIB reset. Both carry `omcc_up`, `ploam` and
+diff --git a/omcid/omci/actions.c b/omcid/omci/actions.c
+index ba2798d..c6efc90 100644
+--- a/omcid/omci/actions.c
++++ b/omcid/omci/actions.c
+@@ -26,6 +26,7 @@
+  * @reply: the response, positioned at the start of the contents
+  * @cls: the class the request names, once looked up
+  * @inst: the instance the request names, once looked up
++ * @failed: the attributes the response names as failed or unsupported
+  * @mds: the request changed the MIB; the MIB data sync counter moves
+  * @reboot: the request is an accepted reboot; the reboot runs once the
+  *          response is queued
+@@ -36,6 +37,7 @@ struct action {
+ 	struct omci_msg *reply;
+ 	const struct me_class *cls;
+ 	struct mib_inst *inst;
++	uint16_t failed;
+ 	bool mds;
+ 	bool reboot;
+ };
+@@ -85,12 +87,12 @@ struct mt_handler {
+ };
+ 
+ /**
+- * result_name - the name of a result code for the log
++ * omci_result_name - the name of a result code
+  * @result: enum omci_result
+  *
+  * Return: the name.
+  */
+-static const char *result_name(int result)
++const char *omci_result_name(int result)
+ {
+ 	switch (result) {
+ 	case OMCI_RESULT_PROCESSING_ERROR:
+@@ -134,10 +136,17 @@ static struct omci_reject *reject_find(struct omci *omci,
+ 	return NULL;
+ }
+ 
++static void reject_last_set(struct omci_reject *kind,
++			    const struct action *action, int result)
++{
++	kind->instance = action->req->instance;
++	kind->failed = action->failed;
++	kind->result = result;
++}
++
+ /**
+- * reject_report - log a refused request
+- * @omci: the core
+- * @req: the request
++ * reject_report - log and count a refused request
++ * @action: the action of the request
+  * @result: its result
+  *
+  * An OLT asks again at every provisioning run for what the ONU refused,
+@@ -148,18 +157,20 @@ static struct omci_reject *reject_find(struct omci *omci,
+  * kinds are not logged; the counters of struct omci_stats carry the rest.
+  * The class in the report traces a refusal to an OLT quirk.
+  */
+-static void reject_report(struct omci *omci, const struct omci_frame *req,
+-			  int result)
++static void reject_report(const struct action *action, int result)
+ {
++	const struct omci_frame *req = action->req;
++	struct omci *omci = action->omci;
+ 	const struct me_class *cls = me_class_find(req->class_id);
+ 	const char *name = cls ? cls->name : "unknown class";
+ 	struct omci_reject *kind = reject_find(omci, req);
+ 
+ 	if (kind) {
+ 		kind->count++;
++		reject_last_set(kind, action, result);
+ 		LOG_D(
+ 		      "OMCI request refused again, %s: %s %s (%u), instance 0x%04x, %u times",
+-		      result_name(result), omci_mt_name(req->mt), name,
++		      omci_result_name(result), omci_mt_name(req->mt), name,
+ 		      req->class_id, req->instance, kind->count);
+ 		return;
+ 	}
+@@ -175,9 +186,10 @@ static void reject_report(struct omci *omci, const struct omci_frame *req,
+ 	kind->class_id = req->class_id;
+ 	kind->mt = req->mt;
+ 	kind->count = 1;
++	reject_last_set(kind, action, result);
+ 	LOG_W("OMCI request refused, %s: %s %s (%u), instance 0x%04x",
+-	      result_name(result), omci_mt_name(req->mt), name, req->class_id,
+-	      req->instance);
++	      omci_result_name(result), omci_mt_name(req->mt), name,
++	      req->class_id, req->instance);
+ }
+ 
+ /**
+@@ -406,8 +418,10 @@ static int act_create(struct action *action)
+ 	if (result) {
+ 		mib_inst_delete(&action->omci->mib, inst);
+ 		result_reply(action, result);
+-		if (result == OMCI_RESULT_PARAMETER_ERROR)
+-			omci_msg_put_u16(action->reply, exec_mask);
++		if (result != OMCI_RESULT_PARAMETER_ERROR)
++			return result;
++		omci_msg_put_u16(action->reply, exec_mask);
++		action->failed = exec_mask;
+ 		return result;
+ 	}
+ 	pm_inst_created(action->omci, inst);
+@@ -717,7 +731,8 @@ static int act_set(struct action *action)
+ 		exec_mask = 0;
+ 	}
+ 	exec_mask |= refused;
+-	if (opt_mask || exec_mask) {
++	action->failed = opt_mask | exec_mask;
++	if (action->failed) {
+ 		result_reply(action, OMCI_RESULT_ATTRIBUTES_FAILED);
+ 		omci_msg_put_u16(action->reply, opt_mask);
+ 		omci_msg_put_u16(action->reply, exec_mask);
+@@ -798,6 +813,7 @@ static int act_get(struct action *action)
+ 		used += attr->size;
+ 		out_mask |= bit;
+ 	}
++	action->failed = opt_mask | exec_mask;
+ 	return omci_get_reply_end(msg, used, out_mask, opt_mask, exec_mask);
+ }
+ 
+@@ -1321,7 +1337,7 @@ int omci_dispatch(struct omci *omci, const struct omci_frame *req)
+ 	result = execute(&action);
+ 	if (result != OMCI_RESULT_OK) {
+ 		omci->stats.failures++;
+-		reject_report(omci, req, result);
++		reject_report(&action, result);
+ 	}
+ 
+ 	if (quirk(&omci->mib, QUIRK_AVC_BEFORE_RESPONSE))
+diff --git a/omcid/omci/omci.h b/omcid/omci/omci.h
+index 06446d3..796b3ee 100644
+--- a/omcid/omci/omci.h
++++ b/omcid/omci/omci.h
+@@ -67,13 +67,20 @@ struct omci_entity {
+ /**
+  * struct omci_reject - a kind of refused request that the log named
+  * @class_id: the managed entity class of the request
++ * @instance: the managed entity instance of the last refusal
++ * @failed: the attributes that the response to the last refusal names as
++ *          failed or unsupported
+  * @mt: its message type
++ * @result: the result of the last refusal, enum omci_result
+  * @count: the refusals of this kind since it was logged first
+  */
+ struct omci_reject {
+ 	uint32_t count;
+ 	uint16_t class_id;
++	uint16_t instance;
++	uint16_t failed;
+ 	uint8_t mt;
++	uint8_t result;
+ };
+ 
+ /**
+@@ -267,6 +274,7 @@ static inline uint64_t omci_now(struct omci *omci)
+ }
+ 
+ int omci_dispatch(struct omci *omci, const struct omci_frame *req);
++const char *omci_result_name(int result);
+ uint32_t omci_mt_action(uint8_t mt);
+ void omci_mib_reset(struct omci *omci);
+ 
+diff --git a/omcid/status.c b/omcid/status.c
+index e57d6c2..cb6e007 100644
+--- a/omcid/status.c
++++ b/omcid/status.c
+@@ -81,6 +81,31 @@ static void hex_string(char *out, size_t max, const uint8_t *data, size_t len)
+ 	out[i * 2] = '\0';
+ }
+ 
++static void rejects_add(const struct omci *omci)
++{
++	unsigned int i;
++	void *list;
++
++	list = ob_msg_array_open(msg, "rejects");
++	for (i = 0; i < omci->n_rejects; i++) {
++		const struct omci_reject *reject = &omci->rejects[i];
++		const struct me_class *cls = me_class_find(reject->class_id);
++		void *table = ob_msg_table_open(msg, NULL);
++
++		ob_msg_string(msg, "message_type", omci_mt_name(reject->mt));
++		ob_msg_u32(msg, "class", reject->class_id);
++		ob_msg_string(msg, "name", cls ? cls->name : "unknown class");
++		ob_msg_u32(msg, "count", reject->count);
++		ob_msg_string(msg, "last_result",
++			      omci_result_name(reject->result));
++		ob_msg_u32(msg, "last_instance", reject->instance);
++		ob_msg_u32(msg, "last_failed_mask", reject->failed);
++		ob_msg_table_close(msg, table);
++	}
++	ob_msg_array_close(msg, list);
++	ob_msg_u8(msg, "rejects_full", omci->rejects_full);
++}
++
+ /**
+  * stats_add - the counters of the core, the channel, libpon and the
+  * reconciler
+@@ -110,6 +135,7 @@ static void stats_add(struct omcid *onu)
+ 	ob_msg_u64(msg, "notify_dropped", stats->notify_dropped);
+ 	ob_msg_u64(msg, "mib_resets", stats->mib_resets);
+ 	ob_msg_u64(msg, "mib_uploads", stats->mib_uploads);
++	rejects_add(&onu->omci);
+ 	ob_msg_table_close(msg, table);
+ 
+ 	table = ob_msg_table_open(msg, "omcc");
+diff --git a/omcid/test/test_runtime.c b/omcid/test/test_runtime.c
+index 3a68171..95ff6ce 100644
+--- a/omcid/test/test_runtime.c
++++ b/omcid/test/test_runtime.c
+@@ -28,6 +28,7 @@
+ #define T_TCI			0x0101
+ #define T_CLASS_ONU_DATA	2
+ #define T_CLASS_ONU_G		256
++#define T_CLASS_UNKNOWN		9000
+ #define T_IPHOST_ME		1
+ #define T_WRITES_BEFORE_PAUSE	3
+ #define T_WRITES_OF_PATH	14
+@@ -2698,6 +2699,137 @@ static void test_scheds_software_status(void)
+ 	t_stop();
+ }
+ 
++struct t_reject {
++	const char *mt;
++	uint16_t class_id;
++	const char *name;
++	uint32_t count;
++	const char *result;
++	uint16_t instance;
++	uint16_t failed;
++};
++
++static const struct fake_field *t_reject_find(const struct ob_msg *reply,
++					      unsigned int index)
++{
++	unsigned int i;
++
++	for (i = 0; i < reply->n_fields; i++) {
++		if (strcmp(reply->field[i].name, "message_type"))
++			continue;
++		if (!index--)
++			return &reply->field[i];
++	}
++	return NULL;
++}
++
++static void t_reject_check(unsigned int index, const struct t_reject *want)
++{
++	static const char *const names[] = {
++		"message_type", "class", "name", "count", "last_result",
++		"last_instance", "last_failed_mask",
++	};
++	const struct fake_field *field;
++	struct ob_msg reply;
++	unsigned int i;
++
++	CHECK_EQ(fake_method_call("status", NULL, &reply), 0);
++	field = t_reject_find(&reply, index);
++	CHECK(field);
++	if (!field)
++		return;
++	for (i = 0; i < ARRAY_SIZE(names); i++)
++		CHECK(!strcmp(field[i].name, names[i]));
++	CHECK(!strcmp(field[0].text, want->mt));
++	CHECK_EQ(field[1].value, want->class_id);
++	CHECK(!strcmp(field[2].text, want->name));
++	CHECK_EQ(field[3].value, want->count);
++	CHECK(!strcmp(field[4].text, want->result));
++	CHECK_EQ(field[5].value, want->instance);
++	CHECK_EQ(field[6].value, want->failed);
++}
++
++static void t_rejects_count(unsigned int count, bool full)
++{
++	const struct fake_field *field;
++	struct ob_msg reply;
++
++	CHECK_EQ(fake_method_call("status", NULL, &reply), 0);
++	CHECK(!t_reject_find(&reply, count));
++	CHECK(!count || t_reject_find(&reply, count - 1));
++	field = fake_msg_find(&reply, "rejects_full");
++	CHECK(field && field->value == full);
++}
++
++static void test_rejects_status(void)
++{
++	static const char *const more[] = {
++		"b750480a0115000180",
++		"b751480a0115ffff80",
++		"b752490a000501800200",
++		"b753440a00820106ffffffffffffffffffffffffffffffffffff010002",
++	};
++	static const struct t_reject lab = {
++		"set", ME_CLASS_PRIORITY_QUEUE, "Priority queue", 1,
++		"attributes failed or unknown", 0, ME_ATTR_MASK(1)
++	};
++	static const struct t_reject repeat = {
++		"set", ME_CLASS_PRIORITY_QUEUE, "Priority queue", 2,
++		"attributes failed or unknown", 1, ME_ATTR_MASK(1)
++	};
++	static const struct t_reject other_result = {
++		"set", ME_CLASS_PRIORITY_QUEUE, "Priority queue", 3,
++		"unknown instance", 0xffff, 0
++	};
++	static const struct t_reject get = {
++		"get", ME_CLASS_CARDHOLDER, "Cardholder", 1,
++		"attributes failed or unknown", 0x0180, ME_ATTR_MASK(7)
++	};
++	static const struct t_reject create = {
++		"create", ME_CLASS_MAPPER, "IEEE 802.1p mapper service profile",
++		1, "parameter error", 0x0106, ME_ATTR_MASK(MAPPER_TP_TYPE)
++	};
++	static const struct t_reject last = {
++		"delete", T_CLASS_UNKNOWN + OMCI_REJECT_KINDS_MAX - 1,
++		"unknown class", 1, "unknown managed entity",
++		OMCI_REJECT_KINDS_MAX - 1, 0
++	};
++	uint64_t failures;
++	unsigned int i;
++
++	t_lab_dev(PON_PLOAM_STATE_O5);
++	t_lab_start();
++	t_rejects_count(0, false);
++	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	t_lab_replay(lab_requests, ARRAY_SIZE(lab_requests));
++	t_rejects_count(1, false);
++	t_reject_check(0, &lab);
++	t_lab_replay(more, 1);
++	t_reject_check(0, &repeat);
++	t_lab_replay(more + 1, 1);
++	t_reject_check(0, &other_result);
++	t_lab_replay(more + 2, 1);
++	t_rejects_count(2, false);
++	t_reject_check(1, &get);
++	t_lab_replay(more + 3, 1);
++	t_rejects_count(3, false);
++	t_reject_check(2, &create);
++
++	failures = onu->omci.stats.failures;
++	CHECK_EQ(failures, 5);
++	t_olt_send(T_TCI + 1, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	t_rejects_count(0, false);
++	CHECK_EQ(onu->omci.stats.failures, failures);
++	for (i = 0; i < OMCI_REJECT_KINDS_MAX; i++)
++		t_olt_send(T_TCI + 2 + i, OMCI_MT_DELETE, T_CLASS_UNKNOWN + i,
++			   i);
++	t_rejects_count(OMCI_REJECT_KINDS_MAX, false);
++	t_olt_send(T_TCI + 2 + i, OMCI_MT_DELETE, T_CLASS_UNKNOWN + i, i);
++	t_rejects_count(OMCI_REJECT_KINDS_MAX, true);
++	t_reject_check(OMCI_REJECT_KINDS_MAX - 1, &last);
++	t_stop();
++}
++
+ static void test_bit_errors_status(void)
+ {
+ 	t_start(PON_PLOAM_STATE_O5);
+@@ -3518,6 +3650,7 @@ int main(void)
+ 	test_session_stop_refused();
+ 	test_session_no_record();
+ 	test_bit_errors_status();
++	test_rejects_status();
+ 	test_scheds_software_status();
+ 	test_gem_encrypted();
+ 	test_omcc_gpon();
+-- 
+2.34.1
+

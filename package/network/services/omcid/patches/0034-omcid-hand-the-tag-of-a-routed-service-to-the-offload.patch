@@ -1,0 +1,865 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 09:34:53 +0100
+Subject: [PATCH] omcid: hand the tag of a routed service to the offload
+
+A tagging operation on the VEIP that adds a tag kept every flow of the service
+in software, because the forwarding engine does not run the filters of tc. The
+owner decided on 2026-12-26 that the hardware adds the tag.
+
+Give the kernel the tag with each GEM port of the service, when the operation
+adds one tag with a fixed VID and P-bit to every untagged frame of the router:
+IPv4, IPv6 and PPPoE sessions. Every other operation that changes a frame
+keeps `no-offload`. A VLAN filter without a list now counts when it discards
+the frames of the router. A GEM port whose tag changes is created again. The
+model and the status show the tag as `push`.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/apply/apply.c       |  17 ++-
+ omcid/apply/tcrules.c     | 113 ++++++++++++++++
+ omcid/apply/tcrules.h     |   4 +
+ omcid/model/model.c       |  65 +++++++++-
+ omcid/model/model.h       |   9 ++
+ omcid/status.c            |  15 +++
+ omcid/test/fake_kernel.c  |  14 +-
+ omcid/test/fake_kernel.h  |   8 ++
+ omcid/test/test_model.c   | 265 ++++++++++++++++++++++++++++++++++++--
+ omcid/test/test_runtime.c |  56 +++++++-
+ 10 files changed, 545 insertions(+), 21 deletions(-)
+
+diff --git a/omcid/apply/apply.c b/omcid/apply/apply.c
+index ba070ab..2fb3b3e 100644
+--- a/omcid/apply/apply.c
++++ b/omcid/apply/apply.c
+@@ -58,6 +58,12 @@ static void observed_gem(void *arg, const struct pon_gem *pg)
+ 	gem->key_ring = pg->key_ring < 0 ? 0 : pg->key_ring;
+ 	gem->hwq = pg->queue < 0 ? 0 : pg->queue;
+ 	gem->no_offload = pg->no_offload > 0;
++	gem->push = (struct model_push){
++		.set = pg->push_set,
++		.tpid = pg->push_tpid,
++		.vid = pg->push_vid,
++		.pbit = pg->push_pbit,
++	};
+ 	gem->state = GEM_STATE_LIVE;
+ }
+ 
+@@ -499,8 +505,8 @@ static int gem_queue(const struct model_gem *gem)
+  * @one: a GEM port
+  * @other: another GEM port
+  *
+- * Return: true when direction, T-CONT, key ring, queue and offload are
+- * equal.
++ * Return: true when direction, T-CONT, key ring, queue, offload and pushed
++ * tag are equal.
+  */
+ static bool gem_same(const struct model_gem *one,
+ 		     const struct model_gem *other)
+@@ -509,7 +515,8 @@ static bool gem_same(const struct model_gem *one,
+ 	       one->tcont_index == other->tcont_index &&
+ 	       one->key_ring == other->key_ring &&
+ 	       gem_queue(one) == gem_queue(other) &&
+-	       one->no_offload == other->no_offload;
++	       one->no_offload == other->no_offload &&
++	       tcrules_push_same(&one->push, &other->push);
+ }
+ 
+ /**
+@@ -1369,6 +1376,10 @@ static int gem_create(struct omcid *onu, const struct model_gem *gem)
+ 		.key_ring = gem->key_ring,
+ 		.queue = gem_queue(gem),
+ 		.no_offload = gem->no_offload,
++		.push_set = gem->push.set,
++		.push_tpid = gem->push.tpid,
++		.push_vid = gem->push.vid,
++		.push_pbit = gem->push.pbit,
+ 	};
+ 
+ 	return pon_gem_new(&onu->pon.lib, &pg);
+diff --git a/omcid/apply/tcrules.c b/omcid/apply/tcrules.c
+index 1671cee..fda75d3 100644
+--- a/omcid/apply/tcrules.c
++++ b/omcid/apply/tcrules.c
+@@ -1450,6 +1450,119 @@ bool tcrules_vlan_effective(const struct model_vlan *vlan)
+ 	return false;
+ }
+ 
++static bool rules_decode_all(const struct model_vlan *vlan)
++{
++	struct rule_treatment treatment;
++	struct rule_filter filter;
++	unsigned int i;
++
++	if (!vlan->present || vlan->enhanced || vlan->rules_dropped)
++		return false;
++	for (i = 0; i < vlan->n_rules; i++) {
++		if (!rule_filter_decode(vlan, &vlan->rules[i], &filter) ||
++		    !rule_treatment_decode(vlan, &vlan->rules[i], &filter,
++					   &treatment))
++			return false;
++	}
++	return true;
++}
++
++static bool filter_takes_untagged(const struct rule_filter *filter,
++				  uint16_t eth_type)
++{
++	unsigned int i;
++
++	if (filter->vlans)
++		return false;
++	for (i = 0; i < filter->n_eth_types; i++) {
++		if (!filter->eth_types[i] || filter->eth_types[i] == eth_type)
++			return true;
++	}
++	return false;
++}
++
++static bool treatment_push_get(const struct rule_treatment *treatment,
++			       struct model_push *push)
++{
++	const struct tag *tag = treatment->add_inner ? &treatment->inner :
++						       &treatment->outer;
++
++	if (treatment->discard || treatment->open != OPEN_NONE ||
++	    treatment->add_inner == treatment->add_outer)
++		return false;
++	push->set = true;
++	push->tpid = tag->tpid;
++	push->vid = tag->vid;
++	push->pbit = tag->pbit;
++	return true;
++}
++
++static bool untagged_push_get(const struct model_vlan *vlan, uint16_t eth_type,
++			      struct model_push *push)
++{
++	struct rule_treatment treatment;
++	struct rule_filter filter;
++	unsigned int i;
++
++	for (i = 0; i < vlan->n_rules; i++) {
++		const struct model_vlan_rule *rule = &vlan->rules[i];
++
++		if (!rule_filter_decode(vlan, rule, &filter) ||
++		    !filter_takes_untagged(&filter, eth_type))
++			continue;
++		return rule_treatment_decode(vlan, rule, &filter, &treatment) &&
++		       treatment_push_get(&treatment, push);
++	}
++	return false;
++}
++
++/**
++ * tcrules_push_same - whether two pushed tags are the same
++ * @one: a tag
++ * @other: another tag
++ *
++ * Return: true when both are not set or every member is equal.
++ */
++bool tcrules_push_same(const struct model_push *one,
++		       const struct model_push *other)
++{
++	if (!one->set || !other->set)
++		return one->set == other->set;
++	return one->tpid == other->tpid && one->vid == other->vid &&
++	       one->pbit == other->pbit;
++}
++
++/**
++ * tcrules_vlan_push_get - the tag an operation adds to every routed frame
++ * @vlan: the extended VLAN tagging operation, ITU-T G.988 clause 9.3.13
++ * @push: the tag, set when this returns true
++ *
++ * The router sends IPv4, IPv6 and PPPoE session frames without a tag. The
++ * kernel holds one tag per GEM port, so all three must take the same one.
++ *
++ * Return: true when every such frame leaves with one tag whose TPID, VID and
++ * P-bit do not depend on the frame.
++ */
++bool tcrules_vlan_push_get(const struct model_vlan *vlan,
++			   struct model_push *push)
++{
++	static const uint16_t eth_types[] = {
++		ETH_TYPE_IPV4, ETH_TYPE_IPV6, ETH_TYPE_PPPOE_SESS,
++	};
++	struct model_push pushes[ARRAY_SIZE(eth_types)] = { 0 };
++	unsigned int i;
++
++	if (!rules_decode_all(vlan))
++		return false;
++	for (i = 0; i < ARRAY_SIZE(eth_types); i++) {
++		if (!untagged_push_get(vlan, eth_types[i], &pushes[i]) ||
++		    !tcrules_push_same(&pushes[0], &pushes[i]))
++			return false;
++	}
++	*push = pushes[0];
++	return true;
++}
++
+ /**
+  * rule_upstream_emit - the upstream filters of one rule
+  * @out: the filters
+diff --git a/omcid/apply/tcrules.h b/omcid/apply/tcrules.h
+index 53fae78..6b54e66 100644
+--- a/omcid/apply/tcrules.h
++++ b/omcid/apply/tcrules.h
+@@ -128,6 +128,10 @@ struct tc_plan {
+ };
+ 
+ bool tcrules_vlan_effective(const struct model_vlan *vlan);
++bool tcrules_vlan_push_get(const struct model_vlan *vlan,
++			   struct model_push *push);
++bool tcrules_push_same(const struct model_push *one,
++		       const struct model_push *other);
+ void tcrules_lock_compile(struct tc_filters *out);
+ void tcrules_compile(const struct desired *des, struct tc_filters *out);
+ void tcrules_devices_compile(const struct desired *des, struct tc_plan *plan);
+diff --git a/omcid/model/model.c b/omcid/model/model.c
+index 9dbb6ba..472885c 100644
+--- a/omcid/model/model.c
++++ b/omcid/model/model.c
+@@ -2671,6 +2671,47 @@ static bool veip_ports_steered(const struct desired *desired)
+ 	return false;
+ }
+ 
++static bool veip_push_get(const struct desired *desired,
++			  struct model_push *push)
++{
++	bool uni = tcrules_vlan_effective(&desired->uni_vlan);
++	bool ani = tcrules_vlan_effective(&desired->ani_vlan);
++
++	if (uni == ani)
++		return false;
++	return tcrules_vlan_push_get(uni ? &desired->uni_vlan :
++					   &desired->ani_vlan, push);
++}
++
++static bool filter_drops(const struct model_vlan_filter *filter, bool tagged)
++{
++	return filter->present &&
++	       (tagged ? filter->tagged : filter->untagged) == FILTER_DISCARD;
++}
++
++static bool port_drops_routed(const struct desired *desired,
++			      const struct model_bridge *br,
++			      const struct model_bridge_port *port,
++			      const struct model_push *push)
++{
++	bool tagged = push->set;
++
++	if (br->sfu || port->kind == PORT_MCAST)
++		return false;
++	if (port->kind == PORT_VEIP)
++		tagged = push->set && tcrules_vlan_effective(&desired->uni_vlan);
++	return filter_drops(&port->filter, tagged);
++}
++
++static void gem_push_set(struct desired *desired, uint32_t gem_id,
++			 const struct model_push *push)
++{
++	struct model_gem *gem = gem_live_find(desired, gem_id);
++
++	if (gem && !gem->no_offload)
++		gem->push = *push;
++}
++
+ /**
+  * offload_mark - the GEM ports whose flows stay away from the offload
+  * @desired: the desired state
+@@ -2679,7 +2720,10 @@ static bool veip_ports_steered(const struct desired *desired)
+  * host, so nothing the host would have done to them on the way out happens.
+  * A GEM port whose frames an extended VLAN tagging operation rewrites or
+  * discards is therefore not a port whose flows may be offloaded. The
+- * kernel cannot see those operations for itself: they live in tc. The
++ * kernel cannot see those operations for itself: they live in tc. An
++ * operation of the VEIP service that adds one fixed tag to each untagged
++ * frame of the router is the exception: the kernel gets the tag with the GEM
++ * port, and the forwarding engine adds it. The
+  * same holds for the GEM ports of an 802.1p mapper on an SFU bridge, whose
+  * frames tc steers by P-bit. It holds for the GEM ports of a bridge port
+  * whose MAC filters (ITU-T G.988 clauses 9.3.6 and 9.3.7) discard frames
+@@ -2688,9 +2732,10 @@ static bool veip_ports_steered(const struct desired *desired)
+  * compiled onto the data interface, so they apply to every GEM port a
+  * steering rule can send a frame to.
+  *
+- * A VLAN tagging filter without a list does not count: it decides on the
+- * presence of a tag alone, and a flow it discards never gets as far as the
+- * offload.
++ * A VLAN tagging filter without a list decides on the presence of a tag alone.
++ * On the VEIP service it counts when it discards the frames of the router as
++ * they reach it: with the added tag, or without one. A new flow never gets as
++ * far as the offload then, but one that is bound already would go on.
+  *
+  * A traffic descriptor does not count. Rate limiting an offloaded flow is
+  * unsolved; the user decided on 2026-09-25 to let such a flow escape the
+@@ -2698,8 +2743,10 @@ static bool veip_ports_steered(const struct desired *desired)
+  */
+ static void offload_mark(struct desired *desired)
+ {
++	struct model_push push = { 0 };
+ 	bool veip_filtered = false;
+ 	unsigned int i, j, gem_index;
++	bool pushed = veip_push_get(desired, &push);
+ 
+ 	for (i = 0; i < desired->n_bridges; i++) {
+ 		const struct model_bridge *br = &desired->bridges[i];
+@@ -2709,7 +2756,9 @@ static void offload_mark(struct desired *desired)
+ 			bool steered = br->sfu && port->kind == PORT_MAPPER;
+ 			bool filtered = port->mac.n_entries ||
+ 					port->mac.preassign ||
+-					port->filter.n_entries;
++					port->filter.n_entries ||
++					port_drops_routed(desired, br, port,
++							  &push);
+ 
+ 			veip_filtered |= filtered && port->kind == PORT_VEIP;
+ 			if (!tcrules_vlan_effective(&port->vlan) && !steered &&
+@@ -2727,6 +2776,12 @@ static void offload_mark(struct desired *desired)
+ 	    !veip_ports_steered(desired))
+ 		return;
+ 
++	if (pushed && !veip_filtered && !veip_ports_steered(desired)) {
++		for (i = 0; i < desired->n_maps; i++)
++			gem_push_set(desired, desired->maps[i].gem_id, &push);
++		return;
++	}
++
+ 	for (i = 0; i < desired->n_maps; i++)
+ 		gem_no_offload(desired, desired->maps[i].gem_id);
+ }
+diff --git a/omcid/model/model.h b/omcid/model/model.h
+index 6c7eb24..464ef57 100644
+--- a/omcid/model/model.h
++++ b/omcid/model/model.h
+@@ -375,6 +375,13 @@ struct model_mcast_port {
+ 	uint16_t ds_tci;
+ };
+ 
++struct model_push {
++	bool set;
++	uint16_t tpid;
++	uint16_t vid;
++	uint8_t pbit;
++};
++
+ /**
+  * struct model_gem - a GEM port
+  * @me_id: the GEM port network CTP instance
+@@ -386,6 +393,7 @@ struct model_mcast_port {
+  * @state: enum model_gem_state
+  * @hwq: the hardware queue of its upstream priority queue, -1 for none
+  * @no_offload: whether its flows stay away from the offload
++ * @push: the tag that an offloaded upstream flow takes when it is untagged
+  * @police_us_set: whether @police_us holds a policer
+  * @police_ds_set: whether @police_ds holds a policer
+  * @police_us: the upstream policer
+@@ -411,6 +419,7 @@ struct model_gem {
+ 	uint8_t state;
+ 	int8_t hwq;
+ 	bool no_offload;
++	struct model_push push;
+ 	bool police_us_set;
+ 	bool police_ds_set;
+ 	struct oa_police police_us;
+diff --git a/omcid/status.c b/omcid/status.c
+index 61219d1..e57d6c2 100644
+--- a/omcid/status.c
++++ b/omcid/status.c
+@@ -586,6 +586,19 @@ static void tc_observed_add(struct oa_tc_observed *tc)
+ 	ob_msg_u32(msg, "kernel_filters_dropped", tc->filters_dropped);
+ }
+ 
++static void push_add(const struct model_push *push)
++{
++	void *table;
++
++	if (!push->set)
++		return;
++	table = ob_msg_table_open(msg, "push");
++	ob_msg_u32(msg, "tpid", push->tpid);
++	ob_msg_u32(msg, "vid", push->vid);
++	ob_msg_u32(msg, "pbit", push->pbit);
++	ob_msg_table_close(msg, table);
++}
++
+ /**
+  * desired_add - the T-CONTs, GEM ports, steering rules and mappers, as
+  * arrays of the reply
+@@ -624,6 +637,7 @@ static void desired_add(struct desired *desired, struct observed *observed)
+ 			   gem->hwq < 0 ? 0xffff : (uint32_t)gem->hwq);
+ 		if (gem->no_offload)
+ 			ob_msg_u8(msg, "no_offload", 1);
++		push_add(&gem->push);
+ 		ob_msg_string(msg, "state",
+ 			      name_of(gem_state_names,
+ 				      ARRAY_SIZE(gem_state_names),
+@@ -678,6 +692,7 @@ static void desired_add(struct desired *desired, struct observed *observed)
+ 			   gem->hwq < 0 ? 0xffff : (uint32_t)gem->hwq);
+ 		if (gem->no_offload)
+ 			ob_msg_u8(msg, "no_offload", 1);
++		push_add(&gem->push);
+ 		ob_msg_table_close(msg, table);
+ 	}
+ 	ob_msg_array_close(msg, list);
+diff --git a/omcid/test/fake_kernel.c b/omcid/test/fake_kernel.c
+index 6e29f72..40471c0 100644
+--- a/omcid/test/fake_kernel.c
++++ b/omcid/test/fake_kernel.c
+@@ -546,6 +546,10 @@ static struct pon_gem gem_report(uint32_t dev_id, const struct fake_gem *entry)
+ 		.key_ring = entry->key_ring,
+ 		.queue = entry->queue,
+ 		.no_offload = entry->no_offload,
++		.push_set = entry->push_set,
++		.push_tpid = entry->push_tpid,
++		.push_vid = entry->push_vid,
++		.push_pbit = entry->push_pbit,
+ 		.encrypted = fake.gem_encrypted_set ? fake.gem_encrypted : -1,
+ 	};
+ }
+@@ -737,7 +741,11 @@ static bool gem_same(const struct fake_gem *existing,
+ 	return existing->dir == requested->dir &&
+ 	       existing->tcont_index == tcont_index &&
+ 	       existing->key_ring == key_ring && existing->queue == queue &&
+-	       existing->no_offload == (requested->no_offload > 0);
++	       existing->no_offload == (requested->no_offload > 0) &&
++	       existing->push_set == requested->push_set &&
++	       existing->push_tpid == requested->push_tpid &&
++	       existing->push_vid == requested->push_vid &&
++	       existing->push_pbit == requested->push_pbit;
+ }
+ 
+ /**
+@@ -797,6 +805,10 @@ int pon_gem_new(struct pon *pon, const struct pon_gem *gem)
+ 	entry->key_ring = gem->key_ring < 0 ? 0 : gem->key_ring;
+ 	entry->queue = gem->queue < 0 ? 0 : gem->queue;
+ 	entry->no_offload = gem->no_offload > 0;
++	entry->push_set = gem->push_set;
++	entry->push_tpid = gem->push_tpid;
++	entry->push_vid = gem->push_vid;
++	entry->push_pbit = gem->push_pbit;
+ 	return 0;
+ }
+ 
+diff --git a/omcid/test/fake_kernel.h b/omcid/test/fake_kernel.h
+index 9636ba4..b18dd04 100644
+--- a/omcid/test/fake_kernel.h
++++ b/omcid/test/fake_kernel.h
+@@ -115,6 +115,10 @@ struct fake_tc {
+  * @key_ring: its key ring
+  * @queue: its queue
+  * @no_offload: its no-offload flag
++ * @push_set: whether it has a push
++ * @push_tpid: the TPID of its push
++ * @push_vid: the VID of its push
++ * @push_pbit: the P-bit of its push
+  */
+ struct fake_gem {
+ 	uint32_t id;
+@@ -123,6 +127,10 @@ struct fake_gem {
+ 	uint32_t key_ring;
+ 	int queue;
+ 	bool no_offload;
++	bool push_set;
++	uint32_t push_tpid;
++	uint32_t push_vid;
++	uint32_t push_pbit;
+ };
+ 
+ /**
+diff --git a/omcid/test/test_model.c b/omcid/test/test_model.c
+index f242f6b..61e64e8 100644
+--- a/omcid/test/test_model.c
++++ b/omcid/test/test_model.c
+@@ -1744,15 +1744,17 @@ static void test_veip_flood(void)
+ }
+ 
+ /**
+- * test_offload_mark - GEM ports under a tagging rule stay in software
++ * test_offload_mark - GEM ports under a tagging rule
+  *
+- * A GEM port whose frames an extended VLAN tagging operation rewrites
+- * cannot be offloaded, because a forwarding engine never runs the filters
+- * that carry the operation. The fixture's VEIP service has one, so every
+- * GEM port its classifier can reach is out and every other one stays in.
++ * A forwarding engine never runs the filters that carry an extended VLAN
++ * tagging operation. The operation of the fixture's VEIP service adds one
++ * fixed tag, so every GEM port its classifier can reach takes that tag. With
++ * a P-bit from the DSCP, every such port stays in software. Every other GEM
++ * port has neither.
+  */
+ static void test_offload_mark(void)
+ {
++	struct mib_inst *evtocd;
+ 	struct desired des;
+ 	unsigned int i, j;
+ 
+@@ -1766,7 +1768,19 @@ static void test_offload_mark(void)
+ 
+ 		for (j = 0; j < des.n_maps; j++)
+ 			mapped |= des.maps[j].gem_id == des.gems[i].gem_id;
+-		CHECK_EQ(des.gems[i].no_offload, mapped);
++		CHECK_EQ(des.gems[i].push.set, mapped);
++		CHECK(!des.gems[i].no_offload);
++	}
++
++	evtocd = mib_inst_find(fx_mib, ME_CLASS_EVTOCD, 0x0201);
++	mib_rows_clear(evtocd, EVTOCD_ATTR_ROWS);
++	vlan_row(evtocd, 15, 4096, 15, 4096, 0, 0, 0, 15, 0, 0,
++		 EVTOCD_PRIO_FROM_DSCP, 100, EVTOCD_TPID_8100);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	for (i = 0; i < des.n_gems; i++) {
++		CHECK_EQ(des.gems[i].no_offload,
++			 model_gem_mapped(&des, des.gems[i].gem_id));
++		CHECK(!des.gems[i].push.set);
+ 	}
+ 	mib_clear(fx_mib);
+ }
+@@ -2047,11 +2061,6 @@ static void test_offload_mark_evtocd(void)
+ 		 0, 3, 200, EVTOCD_TPID_8100);
+ 	CHECK(!t_evtocd_marks());
+ 
+-	evtocd = t_veip_evtocd(EVTOCD_DS_FORWARD);
+-	vlan_row(evtocd, 15, 4096, 15, 4096, 0, 0, 0, 15, 0, 0, 0, 100,
+-		 EVTOCD_TPID_8100);
+-	CHECK(t_evtocd_marks());
+-
+ 	evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
+ 	vlan_row(evtocd, 15, 4096, 8, 200, 0, 0, 1, 15, 0, 0,
+ 		 EVTOCD_PRIO_COPY_INNER, 300, EVTOCD_TPID_8100);
+@@ -2102,6 +2111,139 @@ static void test_offload_mark_evtocd(void)
+ 	CHECK(t_evtocd_marks());
+ }
+ 
++static void t_untagged_row(struct mib_inst *evtocd, uint8_t eth_type,
++			   uint8_t pbit, uint16_t vid)
++{
++	vlan_row(evtocd, 15, 4096, 15, 4096, 0, eth_type, 0, 15, 0, 0, pbit,
++		 vid, EVTOCD_TPID_8100);
++}
++
++static void t_push_check(uint16_t tpid, uint16_t vid, uint8_t pbit)
++{
++	struct desired des;
++	unsigned int i, mapped = 0;
++
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	for (i = 0; i < des.n_gems; i++) {
++		const struct model_gem *gem = &des.gems[i];
++
++		if (!model_gem_mapped(&des, gem->gem_id))
++			continue;
++		mapped++;
++		CHECK_EQ(gem->no_offload, !tpid);
++		CHECK_EQ(gem->push.set, !!tpid);
++		CHECK_EQ(gem->push.tpid, tpid);
++		CHECK_EQ(gem->push.vid, vid);
++		CHECK_EQ(gem->push.pbit, pbit);
++	}
++	CHECK(mapped > 0);
++	mib_clear(fx_mib);
++}
++
++static void test_offload_push(void)
++{
++	struct mib_inst *evtocd;
++	uint8_t mode;
++
++	for (mode = EVTOCD_DS_INVERSE; mode <= EVTOCD_DS_DISCARD; mode++) {
++		evtocd = t_veip_evtocd(mode);
++		t_untagged_row(evtocd, EVTOCD_ETHERTYPE_ANY, 5, 60);
++		t_push_check(0x8100, 60, 5);
++	}
++
++	evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++	attr(evtocd, 4, 0x88a8);
++	vlan_row(evtocd, 15, 4096, 15, 4096, 0, 0, 0, 15, 0, 0, 3, 4094,
++		 EVTOCD_TPID_OUTPUT_DEI0);
++	t_push_check(0x88a8, 4094, 3);
++
++	evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++	vlan_row(evtocd, 15, 4096, 15, 4096, 0, 0, 0, 1, 70, EVTOCD_TPID_8100,
++		 15, 0, 0);
++	t_push_check(0x8100, 70, 1);
++
++	evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++	t_untagged_row(evtocd, EVTOCD_ETHERTYPE_ANY, 0, 60);
++	vlan_row(evtocd, 15, 4096, 8, 200, 0, 0, 1, 15, 0, 0,
++		 EVTOCD_PRIO_COPY_INNER, 300, EVTOCD_TPID_8100);
++	t_push_check(0x8100, 60, 0);
++
++	evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++	t_untagged_row(evtocd, EVTOCD_ETHERTYPE_IPV4, 2, 60);
++	t_untagged_row(evtocd, EVTOCD_ETHERTYPE_IPV6, 2, 60);
++	t_untagged_row(evtocd, EVTOCD_ETHERTYPE_PPPOE, 2, 60);
++	t_untagged_row(evtocd, EVTOCD_ETHERTYPE_ARP, 7, 61);
++	t_push_check(0x8100, 60, 2);
++}
++
++static void test_offload_push_refused(void)
++{
++	struct mib_inst *evtocd;
++	unsigned int i;
++
++	evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++	t_untagged_row(evtocd, EVTOCD_ETHERTYPE_IPV4, 0, 60);
++	t_untagged_row(evtocd, EVTOCD_ETHERTYPE_IPV6, 0, 60);
++	t_push_check(0, 0, 0);
++
++	evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++	t_untagged_row(evtocd, EVTOCD_ETHERTYPE_IPV4, 0, 60);
++	t_untagged_row(evtocd, EVTOCD_ETHERTYPE_IPV6, 0, 60);
++	t_untagged_row(evtocd, EVTOCD_ETHERTYPE_PPPOE, 0, 61);
++	t_push_check(0, 0, 0);
++
++	evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++	t_untagged_row(evtocd, EVTOCD_ETHERTYPE_IPV4, 0, 60);
++	t_untagged_row(evtocd, EVTOCD_ETHERTYPE_IPV6, 1, 60);
++	t_untagged_row(evtocd, EVTOCD_ETHERTYPE_PPPOE, 0, 60);
++	t_push_check(0, 0, 0);
++
++	evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++	t_untagged_row(evtocd, EVTOCD_ETHERTYPE_ANY, EVTOCD_PRIO_FROM_DSCP, 60);
++	t_push_check(0, 0, 0);
++
++	evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++	vlan_row(evtocd, 15, 4096, 15, 4096, 0, 0, 0, 0, 70, EVTOCD_TPID_8100,
++		 0, 60, EVTOCD_TPID_8100);
++	t_push_check(0, 0, 0);
++
++	evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++	t_untagged_row(evtocd, EVTOCD_ETHERTYPE_ANY, 0, 60);
++	vlan_row(evtocd, 15, 4096, 8, 200, EVTOCD_TPID_FILTER_INPUT_DEI1, 0, 0,
++		 15, 0, 0, 15, 0, 0);
++	t_push_check(0, 0, 0);
++
++	evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++	vlan_row(evtocd, 15, 4096, 8, 200, 0, 0, 1, 15, 0, 0,
++		 EVTOCD_PRIO_COPY_INNER, 300, EVTOCD_TPID_8100);
++	t_push_check(0, 0, 0);
++
++	evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++	t_untagged_row(evtocd, EVTOCD_ETHERTYPE_ANY, 0, 60);
++	attr(evtocd, EVTOCD_ENHANCED_MODE, 1);
++	t_push_check(0, 0, 0);
++
++	evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++	vlan_row(evtocd, 15, 4096, 15, 4096, 0, EVTOCD_ETHERTYPE_IPV4, 0, 15, 0,
++		 0, 15, 0, 0);
++	t_untagged_row(evtocd, EVTOCD_ETHERTYPE_ANY, 0, 60);
++	t_push_check(0, 0, 0);
++
++	evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++	attr(evtocd, 4, 0x88a8);
++	t_untagged_row(evtocd, EVTOCD_ETHERTYPE_IPV4, 0, 60);
++	vlan_row(evtocd, 15, 4096, 15, 4096, 0, EVTOCD_ETHERTYPE_ANY, 0, 15, 0,
++		 0, 0, 60, EVTOCD_TPID_OUTPUT_DEI0);
++	t_push_check(0, 0, 0);
++
++	evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
++	t_untagged_row(evtocd, EVTOCD_ETHERTYPE_ANY, 0, 60);
++	for (i = 0; i <= MODEL_VLAN_RULES_MAX; i++)
++		vlan_row(evtocd, 15, 4096, 8, 100 + i, 0, 0, 0, 15, 0, 0, 15, 0,
++			 0);
++	t_push_check(0, 0, 0);
++}
++
+ static void t_evtocd_add(uint8_t assoc, uint16_t pointer, uint16_t vid)
+ {
+ 	struct mib_inst *me = mib_inst_find(fx_mib, ME_CLASS_EVTOCD, 0x0901);
+@@ -2117,6 +2259,102 @@ static void t_evtocd_add(uint8_t assoc, uint16_t pointer, uint16_t vid)
+ 		 vid ? 0 : 15, vid, EVTOCD_TPID_8100);
+ }
+ 
++static void t_push_bridge(uint8_t assoc, uint16_t pointer)
++{
++	struct mib_inst *me;
++
++	veip_mcast_fill(1);
++	mib_inst_delete(fx_mib, mib_inst_find(fx_mib, ME_CLASS_BRIDGE_PORT,
++					      2310));
++	attr(mib_inst_find(fx_mib, ME_CLASS_VLAN_FILTER, 2306), 2, 0);
++	me = inst(ME_CLASS_EVTOCD, 0x0a01);
++	attr(me, 1, assoc);
++	attr(me, 3, 0x8100);
++	attr(me, 4, 0x8100);
++	attr(me, 7, pointer);
++	t_untagged_row(me, EVTOCD_ETHERTYPE_ANY, 5, 60);
++}
++
++static void t_vlan_filter_op(uint16_t port_me, uint8_t op)
++{
++	struct mib_inst *vf = mib_inst_find(fx_mib, ME_CLASS_VLAN_FILTER,
++					    port_me);
++
++	if (!vf)
++		vf = inst(ME_CLASS_VLAN_FILTER, port_me);
++	attr(vf, 2, op);
++}
++
++static void test_offload_push_bridge(void)
++{
++	t_push_bridge(EVTOCD_ASSOC_VEIP, 0x0201);
++	t_push_check(0x8100, 60, 5);
++	t_push_bridge(EVTOCD_ASSOC_GEM_IWTP, 1);
++	t_push_check(0x8100, 60, 5);
++
++	t_push_bridge(EVTOCD_ASSOC_VEIP, 0x0201);
++	vid_filter_add(513, 60);
++	t_push_check(0, 0, 0);
++
++	t_push_bridge(EVTOCD_ASSOC_VEIP, 0x0201);
++	attr(inst(ME_CLASS_PORT_FILTER_PREASSIGN, 513), 3, 1);
++	t_push_check(0, 0, 0);
++
++	t_push_bridge(EVTOCD_ASSOC_VEIP, 0x0201);
++	vid_filter_add(2306, 60);
++	t_push_check(0, 0, 0);
++
++	t_push_bridge(EVTOCD_ASSOC_VEIP, 0x0201);
++	t_evtocd_add(EVTOCD_ASSOC_GEM_IWTP, 1, 100);
++	t_push_check(0, 0, 0);
++
++	t_push_bridge(EVTOCD_ASSOC_VEIP, 0x0201);
++	veip_mapper_port_add();
++	t_push_check(0, 0, 0);
++}
++
++static void test_offload_filter_op_other(void)
++{
++	struct desired des;
++
++	t_push_bridge(EVTOCD_ASSOC_VEIP, 0x0201);
++	t_vlan_filter_op(4095, 1);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	CHECK(!model_gem_find(&des, 4095)->no_offload);
++	CHECK(!model_gem_find(&des, 2306)->no_offload);
++	mib_clear(fx_mib);
++
++	sfu_fill();
++	t_vlan_filter_op(0x0102, 2);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	CHECK(!model_gem_find(&des, 3000)->no_offload);
++	mib_clear(fx_mib);
++}
++
++static void test_offload_push_filter_op(void)
++{
++	t_push_bridge(EVTOCD_ASSOC_VEIP, 0x0201);
++	t_vlan_filter_op(513, 1);
++	t_push_check(0, 0, 0);
++	t_push_bridge(EVTOCD_ASSOC_VEIP, 0x0201);
++	t_vlan_filter_op(2306, 1);
++	t_push_check(0, 0, 0);
++	t_push_bridge(EVTOCD_ASSOC_VEIP, 0x0201);
++	t_vlan_filter_op(513, 2);
++	t_vlan_filter_op(2306, 2);
++	t_push_check(0x8100, 60, 5);
++
++	t_push_bridge(EVTOCD_ASSOC_GEM_IWTP, 1);
++	t_vlan_filter_op(513, 1);
++	t_push_check(0x8100, 60, 5);
++	t_push_bridge(EVTOCD_ASSOC_GEM_IWTP, 1);
++	t_vlan_filter_op(513, 2);
++	t_push_check(0, 0, 0);
++	t_push_bridge(EVTOCD_ASSOC_GEM_IWTP, 1);
++	t_vlan_filter_op(2306, 1);
++	t_push_check(0, 0, 0);
++}
++
+ static void test_offload_mark_ani(void)
+ {
+ 	struct desired des;
+@@ -4796,6 +5034,11 @@ int main(void)
+ 	test_offload_mark_ports();
+ 	test_offload_mark_filter();
+ 	test_offload_mark_evtocd();
++	test_offload_push();
++	test_offload_push_refused();
++	test_offload_push_bridge();
++	test_offload_push_filter_op();
++	test_offload_filter_op_other();
+ 	test_offload_mark_ani();
+ 	test_mapper_downstream_gem();
+ 	test_mapper_null_pointer();
+diff --git a/omcid/test/test_runtime.c b/omcid/test/test_runtime.c
+index 4923f96..3a68171 100644
+--- a/omcid/test/test_runtime.c
++++ b/omcid/test/test_runtime.c
+@@ -493,6 +493,18 @@ static void test_lab_offload(void)
+ 	static const char *const tag_added[] = {
+ 		"b748480a00ab01050400f0000000f0000000000f000000000324",
+ 	};
++	static const char *const tagged_pass[] = {
++		"b750480a00540105400000",
++	};
++	static const char *const tagged_drop[] = {
++		"b751480a00540105400001",
++	};
++	static const char *const tag_moved[] = {
++		"b74a480a00ab01050400f0000000f0000000000f0000000501e4",
++	};
++	static const char *const tag_from_dscp[] = {
++		"b74b480a00ab01050400f0000000f0000000000f0000000a01e4",
++	};
+ 	static const char *const tag_kept[] = {
+ 		"b749480a00ab01050400f0000000f0000000000f0000000f",
+ 	};
+@@ -527,13 +539,55 @@ static void test_lab_offload(void)
+ 	CHECK_EQ(fake_log_count("gem-del 261"), 1);
+ 	CHECK_EQ(fake_log_count("gem-new 261"), 1);
+ 	CHECK(fake.gems[0].no_offload);
++	CHECK(!fake.gems[0].push_set);
+ 	CHECK_EQ(fake.n_maps, MODEL_PBITS);
+ 	CHECK_EQ(apply_audit(onu), 0);
+ 
+-	t_lab_replay(tag_kept, ARRAY_SIZE(tag_kept));
++	t_lab_replay(tagged_pass, ARRAY_SIZE(tagged_pass));
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK_EQ(fake_log_count("gem-new 261"), 2);
++	CHECK(!fake.gems[0].no_offload);
++	CHECK(fake.gems[0].push_set);
++	CHECK_EQ(fake.gems[0].push_tpid, 0x8100);
++	CHECK_EQ(fake.gems[0].push_vid, 100);
++	CHECK_EQ(fake.gems[0].push_pbit, 0);
++	CHECK_EQ(apply_audit(onu), 0);
++
++	t_lab_replay(tag_moved, ARRAY_SIZE(tag_moved));
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK_EQ(fake_log_count("gem-new 261"), 3);
++	CHECK_EQ(fake.gems[0].push_vid, 60);
++	CHECK_EQ(fake.gems[0].push_pbit, 5);
++	CHECK_EQ(apply_audit(onu), 0);
++
++	t_lab_replay(tagged_drop, ARRAY_SIZE(tagged_drop));
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK_EQ(fake_log_count("gem-del 261"), 4);
++	CHECK_EQ(fake_log_count("gem-new 261"), 4);
++	CHECK(fake.gems[0].no_offload);
++	CHECK(!fake.gems[0].push_set);
++	CHECK_EQ(apply_audit(onu), 0);
++
++	fake.n_log = 0;
++	t_lab_replay(tagged_pass, ARRAY_SIZE(tagged_pass));
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK_EQ(fake_log_count("gem-new 261"), 1);
++	CHECK(fake.gems[0].push_set);
++
++	t_lab_replay(tag_from_dscp, ARRAY_SIZE(tag_from_dscp));
+ 	fake_timer_fire(onu->apply.quiet_timer);
+ 	CHECK_EQ(fake_log_count("gem-new 261"), 2);
++	CHECK(fake.gems[0].no_offload);
++	CHECK(!fake.gems[0].push_set);
++	CHECK_EQ(apply_audit(onu), 0);
++
++	fake.n_log = 0;
++	t_lab_replay(tagged_drop, ARRAY_SIZE(tagged_drop));
++	t_lab_replay(tag_kept, ARRAY_SIZE(tag_kept));
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK_EQ(fake_log_count("gem-new 261"), 1);
+ 	CHECK(!fake.gems[0].no_offload);
++	CHECK(!fake.gems[0].push_set);
+ 	CHECK_EQ(t_egress_filters(), 37);
+ 	CHECK_EQ(apply_audit(onu), 0);
+ 	t_stop();

@@ -1,0 +1,350 @@
+From d9ff88dc72db2f3626f59648bc2ab0172680a66a Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 12:25:03 +0100
+Subject: [PATCH] omcid: hold the OMCC down on G-PON until the OLT speaks
+
+omcid declared the OMCC up at the edge into O5. That holds for ITU-T
+G.9807.1, where the ONU-ID names the GEM port of the OMCC. In ITU-T
+G.984.3 the OLT assigns that GEM port with the Configure_Port-ID PLOAM
+message after the ONU is in O5 (ITU-T G.988 clause B.1). The kernel
+refuses a PDU before that, and the core counts the notification as sent:
+an alarm raised in the window never reached the OLT.
+
+On a G-PON device the first PDU of the OLT in O5 now brings the OMCC up.
+The MAC takes OMCI only from the assigned GEM port, so that PDU proves the
+assignment. The queued notifications go out then.
+
+The reconciler keeps its condition, O5 with the OMCI channel owned, under
+the new name operational. A restart of omcid on a link in O5 therefore
+does not delay the service until the OLT sends a request.
+
+The receive callback moves below the state functions that it calls.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/README.md           |  7 ++++
+ omcid/apply/apply.c       |  6 +--
+ omcid/main.c              | 79 +++++++++++++++++++++++----------------
+ omcid/omcid.h             |  6 ++-
+ omcid/test/test_apply.c   |  2 +-
+ omcid/test/test_runtime.c | 59 ++++++++++++++++++++++++++++-
+ 6 files changed, 120 insertions(+), 39 deletions(-)
+
+diff --git a/omcid/README.md b/omcid/README.md
+index a69a635..8cf696a 100644
+--- a/omcid/README.md
++++ b/omcid/README.md
+@@ -423,12 +423,19 @@ switch for it. The mode decides these things:
+ | ME 312, FEC PM | served | served |
+ | Signal fail and signal degrade | no alarm | from the FEC counters |
+ | Name of the activation state after O1 | O2, O3 | O2-3 |
++| OMCC up | in O5, from the first PDU of the OLT | in O5 |
+ 
+ A class that is not served is absent from the MIB and from the ME type
+ table of the OMCI managed entity (ME 287), and a request for it answers
+ result 4, unknown managed entity. ITU-T G.984.3 Annex B makes the
+ authentication of ME 332 optional for a G-PON ONU; omcid leaves it out.
+ 
++A G.984 OLT assigns the GEM port of the OMCC with the Configure_Port-ID
++PLOAM message, after the ONU is in O5. The `pon` family does not report
++that assignment. The first PDU of the OLT proves it, so omcid keeps its
++alarms and attribute value changes queued until then. The reconciler runs
++from O5 on in every mode.
++
+ The encryption state of a GEM port network CTP (attribute 8) follows the
+ key ring (attribute 10) in every mode. A G.984 OLT leaves the key ring at
+ 0 and turns the encryption of a port on with the Encrypted_Port-ID PLOAM
+diff --git a/omcid/apply/apply.c b/omcid/apply/apply.c
+index ad768ea..4ae6e91 100644
+--- a/omcid/apply/apply.c
++++ b/omcid/apply/apply.c
+@@ -2085,7 +2085,7 @@ static void audit_cb(void *priv)
+ 	struct omcid *onu = priv;
+ 	struct apply *apply = &onu->apply;
+ 
+-	if (onu->omcc_up && !apply->settling && apply_audit(onu) > 0 &&
++	if (onu->operational && !apply->settling && apply_audit(onu) > 0 &&
+ 	    apply->last_repairable)
+ 		apply_schedule(onu);
+ 	ob_timer_set(apply->audit, APPLY_AUDIT_MS);
+@@ -2095,7 +2095,7 @@ static void audit_cb(void *priv)
+  * apply_run - reconcile once
+  * @onu: the daemon
+  *
+- * Held while the OMCC is down. Deletes go first in dependency order,
++ * Held while the ONU is not operational. Deletes go first in dependency order,
+  * then creates. While the OLT provisions again after a MIB reset, only the
+  * T-CONTs, the GEM ports, the GEM and gem-mapper network devices and the
+  * mapper rules that are missing are created; the deletes, the traffic
+@@ -2113,7 +2113,7 @@ int apply_run(struct omcid *onu)
+ 	int errors;
+ 
+ 	apply->pending = false;
+-	if (!onu->omcc_up) {
++	if (!onu->operational) {
+ 		apply->stats.held++;
+ 		return 0;
+ 	}
+diff --git a/omcid/main.c b/omcid/main.c
+index 833676f..67bff59 100644
+--- a/omcid/main.c
++++ b/omcid/main.c
+@@ -248,36 +248,12 @@ static struct omci_ops core_ops = {
+ 	.pm_sample = omcid_pm_sample,
+ };
+ 
+-/**
+- * omcc_rx - run a request of the OLT
+- * @omcc: the channel
+- * @pdu: the message
+- * @len: its length
+- *
+- * The request goes into the frame ring and counts as activity of the
+- * settle before the core runs it.
+- */
+-static void omcc_rx(struct omcc *omcc, const uint8_t *pdu, size_t len)
+-{
+-	struct omcid *onu = omcc->priv;
+-
+-	omcid_frame_record(onu, pdu, len, false);
+-	apply_activity(onu, false);
+-	omci_rx(&onu->omci, pdu, len);
+-}
+-
+-static const struct omcc_ops omcc_ops = {
+-	.rx = omcc_rx,
+-	.drained = omcc_drained,
+-};
+-
+ /**
+  * omcc_state_set - note that the OMCC went up or down
+  * @onu: the daemon
+  * @up: the OMCC is up
+  *
+- * A change goes to the core and to the status event; the reconciler runs
+- * soon after the OMCC went up.
++ * A change goes to the core and to the status event.
+  */
+ static void omcc_state_set(struct omcid *onu, bool up)
+ {
+@@ -293,23 +269,60 @@ static void omcc_state_set(struct omcid *onu, bool up)
+ 		LOG_N("OMCC down");
+ 	}
+ 	omci_omcc_set(&onu->omci, up);
++	omcid_status_event(onu, "omci.omcc");
++}
++
++static void operation_state_set(struct omcid *onu, bool up)
++{
++	if (onu->operational == up)
++		return;
++	onu->operational = up;
++	onu->olt_heard = false;
+ 	if (up)
+ 		apply_schedule(onu);
+-	omcid_status_event(onu, "omci.omcc");
+ }
+ 
+ /**
+  * omcc_state_update - set the OMCC from the PLOAM state and the channel
+  * @onu: the daemon
+  *
+- * The OMCC is up in O5 while the daemon owns the OMCI channel.
++ * The OMCC is up in O5 while the daemon owns the OMCI channel. A G-PON
++ * device also needs a PDU of the OLT in this O5.
+  */
+ static void omcc_state_update(struct omcid *onu)
+ {
+-	omcc_state_set(onu, onu->omcc_open &&
+-		       onu->pon.caps.ploam == PON_PLOAM_STATE_O5);
++	operation_state_set(onu, onu->omcc_open &&
++			    onu->pon.caps.ploam == PON_PLOAM_STATE_O5);
++	omcc_state_set(onu, onu->operational &&
++		       (onu->olt_heard ||
++			onu->pon.caps.mode != PON_MODE_GPON));
++}
++
++/**
++ * omcc_rx - run a request of the OLT
++ * @omcc: the channel
++ * @pdu: the message
++ * @len: its length
++ *
++ * The request goes into the frame ring and counts as activity of the
++ * settle before the core runs it.
++ */
++static void omcc_rx(struct omcc *omcc, const uint8_t *pdu, size_t len)
++{
++	struct omcid *onu = omcc->priv;
++
++	omcid_frame_record(onu, pdu, len, false);
++	apply_activity(onu, false);
++	onu->olt_heard = onu->operational;
++	omcc_state_update(onu);
++	omci_rx(&onu->omci, pdu, len);
+ }
+ 
++static const struct omcc_ops omcc_ops = {
++	.rx = omcc_rx,
++	.drained = omcc_drained,
++};
++
+ /**
+  * omcc_reopen - own the OMCI channel of the PON device again
+  * @onu: the daemon
+@@ -335,7 +348,7 @@ static void omcc_reopen(struct omcid *onu)
+  * omcc_retry_cb - try the OMCI channel again
+  * @priv: the daemon
+  *
+- * A channel that is owned again brings the OMCC up in O5.
++ * The OMCC follows a channel that is owned again (omcc_state_update()).
+  *
+  * Context: the event loop.
+  */
+@@ -355,8 +368,8 @@ static void omcc_retry_cb(void *priv)
+  * @state: the new state
+  *
+  * The stored disabled state follows the entry into and the exit from O7.
+- * The OMCC is up in O5 only, while the OMCI channel is owned. The interval
+- * of the bit error alarms ends.
++ * The OMCC follows (omcc_state_update()). The interval of the bit error
++ * alarms ends.
+  */
+ static void pon_ploam(struct omcid_pon *pon, uint32_t state)
+ {
+@@ -511,10 +524,10 @@ static void pon_device(struct omcid_pon *pon, bool present)
+ 
+ 	if (!present) {
+ 		LOG_W("the PON device went away");
+-		omcc_state_set(onu, false);
+ 		if (onu->omcc_open)
+ 			omcc_close(&onu->omcc);
+ 		onu->omcc_open = false;
++		omcc_state_update(onu);
+ 		ob_timer_cancel(onu->omcc_retry);
+ 		onu->omcc_retry_ms = 0;
+ 		return;
+diff --git a/omcid/omcid.h b/omcid/omcid.h
+index 4eff4ea..9b7aef0 100644
+--- a/omcid/omcid.h
++++ b/omcid/omcid.h
+@@ -106,7 +106,9 @@ struct omcid_fec {
+  * @omcc_ups: the number of times the OMCC went up
+  * @omcc_downs: the number of times the OMCC went down
+  * @ploam_changes: the number of changes of the PLOAM state
+- * @omcc_up: the OMCC is up: O5 with the OMCI channel owned
++ * @operational: O5 with the OMCI channel owned
++ * @olt_heard: the OLT sent a PDU since the ONU became operational
++ * @omcc_up: the OMCC is up: @operational, on a G-PON device also @olt_heard
+  * @omcc_open: the daemon owns the OMCI channel
+  * @reboot_pending: a reboot waits for the queues to drain
+  * @mib_reset_seen: the OLT reset the MIB since the start
+@@ -145,6 +147,8 @@ struct omcid {
+ 	unsigned int omcc_ups;
+ 	unsigned int omcc_downs;
+ 	unsigned int ploam_changes;
++	bool operational;
++	bool olt_heard;
+ 	bool omcc_up;
+ 	bool omcc_open;
+ 	bool reboot_pending;
+diff --git a/omcid/test/test_apply.c b/omcid/test/test_apply.c
+index dd48d2a..6a2d0bb 100644
+--- a/omcid/test/test_apply.c
++++ b/omcid/test/test_apply.c
+@@ -46,7 +46,7 @@ static void setup(void)
+ 	onu.cfg = fx_cfg;
+ 	fx_mib = &onu.omci.mib;
+ 	apply_init(&onu);
+-	onu.omcc_up = true;
++	onu.operational = true;
+ }
+ 
+ /**
+diff --git a/omcid/test/test_runtime.c b/omcid/test/test_runtime.c
+index d6f3829..2d7e838 100644
+--- a/omcid/test/test_runtime.c
++++ b/omcid/test/test_runtime.c
+@@ -176,7 +176,7 @@ static void test_start_gpon(void)
+ 	CHECK_EQ(fake.dev_set.registration_id_len, PON_PASSWORD_MAX);
+ 	CHECK_MEM(fake.dev_set.registration_id, "0123456789",
+ 		  PON_PASSWORD_MAX);
+-	CHECK(onu->omcc_up);
++	CHECK(!onu->omcc_up);
+ 	CHECK(fake_log_has("pon device 1, mode gpon, ploam O5, up to "));
+ 	CHECK_EQ(onu->cfg.n_uni, 0);
+ 	CHECK(!strcmp(onu->cfg.veip_device, "pon0"));
+@@ -576,6 +576,62 @@ static void test_dev_returns(void)
+ 	t_stop();
+ }
+ 
++static void t_ploam(uint32_t ploam)
++{
++	struct pon_dev_info dev = fake.devs[0];
++
++	dev.ploam = ploam;
++	fake.pon->ops->ploam(fake.pon, &dev);
++}
++
++static void test_omcc_gpon(void)
++{
++	struct mib_inst *ani;
++
++	fake_reset();
++	fake_backend_reset();
++	memset(onu, 0, sizeof(*onu));
++	t_config();
++	t_dev(T_DEV_ID, PON_PLOAM_STATE_O1)->mode = PON_MODE_GPON;
++	CHECK_EQ(omcid_start(onu, "omci", 0, -1), 0);
++	fake_timer_fire(onu->apply.run);
++
++	t_ploam(PON_PLOAM_STATE_O5);
++	CHECK(onu->operational);
++	CHECK(!onu->omcc_up);
++	CHECK(fake_timer_armed(onu->apply.run));
++	ani = mib_inst_find(&onu->omci.mib, ME_CLASS_ANI_G, SEED_ANI_G);
++	omci_alarm_set(&onu->omci, ani, 0, true);
++	fake_timer_fire(onu->poll);
++	CHECK_EQ(fake.omci_sent, 0);
++	CHECK(onu->omci.notify_count > 0);
++
++	t_olt_send(T_TCI, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	CHECK(onu->omcc_up);
++	CHECK_EQ(onu->omcc_ups, 1);
++	CHECK(fake.omci_sent >= 2);
++	CHECK_EQ(onu->omci.notify_count, 0);
++
++	t_ploam(PON_PLOAM_STATE_O3);
++	CHECK(!onu->operational);
++	CHECK(!onu->omcc_up);
++	t_ploam(PON_PLOAM_STATE_O5);
++	CHECK(onu->operational);
++	CHECK(!onu->omcc_up);
++	t_olt_send(T_TCI + 1, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	CHECK(onu->omcc_up);
++	CHECK_EQ(onu->omcc_ups, 2);
++
++	t_ploam(PON_PLOAM_STATE_O1);
++	t_olt_send(T_TCI + 2, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	CHECK(!onu->omcc_up);
++	t_ploam(PON_PLOAM_STATE_O5);
++	CHECK(!onu->omcc_up);
++	t_dev_gone();
++	CHECK(!onu->operational);
++	t_stop();
++}
++
+ /**
+  * test_omcc_reopen - a channel that cannot be owned again is retried
+  *
+@@ -973,6 +1029,7 @@ int main(void)
+ 	test_ploam_reboot();
+ 	test_ploam_ber();
+ 	test_dev_returns();
++	test_omcc_gpon();
+ 	test_omcc_reopen();
+ 	test_resync_devices();
+ 	test_reboot_fails();
+-- 
+2.34.1
+

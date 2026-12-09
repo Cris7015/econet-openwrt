@@ -1,0 +1,108 @@
+From 721ed3eda468df9dbfaaf10ce6d8e5fa08e033fe Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 13:35:29 +0100
+Subject: [PATCH] omcid: report the unsupported parts of a finished MIB only
+
+apply_run() counts and logs what the model leaves out on every run, also
+while the OLT provisions after a MIB reset. The MIB is then incomplete. An
+OLT that creates an 802.1p mapper before the bridge port that points to it
+gets one "bridge configurations not supported" line at each activation,
+although omcid serves the finished configuration.
+
+Check the limits once the settle is over. The run at its end sees the
+finished MIB and still logs what omcid does not support.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/README.md         |  2 ++
+ omcid/apply/apply.c     |  7 ++++---
+ omcid/test/test_apply.c | 21 +++++++++++++++++++++
+ 3 files changed, 27 insertions(+), 3 deletions(-)
+
+diff --git a/omcid/README.md b/omcid/README.md
+index 8cf696a..13db9b4 100644
+--- a/omcid/README.md
++++ b/omcid/README.md
+@@ -835,6 +835,8 @@ reconciler settles:
+   differ.
+ - The traffic control, the subscriber port settings and the network set
+   for netifd wait.
++- The log lines about configurations that omcid leaves out wait, because
++  the MIB is incomplete until the OLT is done.
+ 
+ The settle ends 1 s (`APPLY_SETTLE_QUIET_MS`) after the last PDU of the
+ OLT, counted from the first create or set after the reset, and at the
+diff --git a/omcid/apply/apply.c b/omcid/apply/apply.c
+index 4ae6e91..21d716f 100644
+--- a/omcid/apply/apply.c
++++ b/omcid/apply/apply.c
+@@ -2099,8 +2099,8 @@ static void audit_cb(void *priv)
+  * then creates. While the OLT provisions again after a MIB reset, only the
+  * T-CONTs, the GEM ports, the GEM and gem-mapper network devices and the
+  * mapper rules that are missing are created; the deletes, the traffic
+- * control, the port settings and the network set wait for the end of the
+- * settle. A failed
++ * control, the port settings, the network set and the report of what is left
++ * out wait for the end of the settle. A failed
+  * operation arms a retry with growing backoff. Failures that repeat
+  * APPLY_RETRY_LOUD times at the longest delay go on at debug level.
+  *
+@@ -2123,7 +2123,8 @@ int apply_run(struct omcid *onu)
+ 	model_build(&onu->omci.mib, &onu->cfg, &apply->desired);
+ 	tcrules_compile(&apply->desired, &apply->filters);
+ 	tcrules_devices_compile(&apply->desired, &apply->plan);
+-	limits_check(apply);
++	if (!apply->settling)
++		limits_check(apply);
+ 	if (observe(onu)) {
+ 		errors = -1;
+ 		goto retry;
+diff --git a/omcid/test/test_apply.c b/omcid/test/test_apply.c
+index 6a2d0bb..8b4b48f 100644
+--- a/omcid/test/test_apply.c
++++ b/omcid/test/test_apply.c
+@@ -24,6 +24,7 @@
+ #define DEVICE_GEM_BASE		3000
+ #define MISMATCHES_PER_DEVICE_LEFT_OUT	3
+ #define T_TCONT_BEYOND		40
++#define T_BARE_MAPPER		0x4001
+ 
+ static struct omcid onu;
+ static struct ob_network pub;
+@@ -592,6 +593,25 @@ static void test_limits_once(void)
+ 	mib_clear(fx_mib);
+ }
+ 
++static void test_limits_settle(void)
++{
++	unsigned int warnings;
++
++	setup();
++	apply_arm(&onu);
++	sfu_fill();
++	inst(ME_CLASS_MAPPER, T_BARE_MAPPER);
++	warnings = fake_backend.logs[LOG_WARNING];
++	CHECK_EQ(apply_run(&onu), 0);
++	CHECK_EQ(onu.apply.desired.bridges_unsupported, 1);
++	CHECK_EQ(fake_backend.logs[LOG_WARNING], warnings);
++
++	fake_timer_fire(onu.apply.settle_cap);
++	CHECK_EQ(onu.apply.limits.bridges, 1);
++	CHECK_EQ(fake_backend.logs[LOG_WARNING], warnings + 1);
++	mib_clear(fx_mib);
++}
++
+ /**
+  * test_tcont_beyond - a T-CONT at an index the reconciler cannot track
+  *
+@@ -1354,6 +1374,7 @@ int main(void)
+ 	test_links_dropped();
+ 	test_gems_dropped();
+ 	test_limits_once();
++	test_limits_settle();
+ 	test_tcont_beyond();
+ 	test_devices_dropped();
+ 	test_sfu_mapper();
+-- 
+2.34.1
+

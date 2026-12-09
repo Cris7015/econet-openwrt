@@ -1,0 +1,764 @@
+From d22a0fd75ed171a745593acdab899e18fc0dd21b Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 14:06:23 +0100
+Subject: [PATCH] omcid: end an OLT session at the start that has no MIB
+
+omcid keeps no MIB over a restart. If it restarts while the link stays in
+O5, the OLT sees no change and sends no OMCI message. The OMCC of a G-PON
+ONU then never comes up, and the next change of the OLT acts on an empty
+MIB. The Adtran SDX 6324 left an ONU in that state.
+
+An OLT provisions an ONU after it ranged it. If the link is enabled and in
+O5 or O6 when omcid starts, stop the link before the identity request, which
+starts it again. The pon family has no command that ends a session and
+leaves the link enabled. omcid already sends enable 1 at every start, so the
+stop right before it loses no enable 0 of a user that a start kept before.
+
+O1 to O4 have no session to end. O7 stays, because only the OLT releases the
+ONU. If the OLT disables the ONU while the link stops, read the state from
+the notifications, store it and start the link with it.
+
+procd starts a crashed omcid again after 5 s, up to 20 times. Keep the
+number of ended sessions in /var/run/omcid.session, which a clean stop
+removes, and leave the session alone after 3 ends less than an hour apart.
+The status method reports the count and whether the session was left.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/CMakeLists.txt      |  19 ++--
+ omcid/README.md           |  33 +++++++
+ omcid/apply/pon.c         |  17 ++--
+ omcid/apply/pon.h         |   1 +
+ omcid/identity.c          |  41 ++++++--
+ omcid/main.c              |   6 +-
+ omcid/omcid.h             |  10 ++
+ omcid/session.c           | 102 ++++++++++++++++++++
+ omcid/status.c            |   2 +
+ omcid/test/fake_kernel.c  |  11 +++
+ omcid/test/fake_kernel.h  |   7 ++
+ omcid/test/test_runtime.c | 191 ++++++++++++++++++++++++++++++++++++++
+ 12 files changed, 416 insertions(+), 24 deletions(-)
+ create mode 100644 omcid/session.c
+
+diff --git a/omcid/CMakeLists.txt b/omcid/CMakeLists.txt
+index a467c4e..625b553 100644
+--- a/omcid/CMakeLists.txt
++++ b/omcid/CMakeLists.txt
+@@ -150,8 +150,14 @@ if(OMCID_HOST)
+ 		       model/model.c ethernet.c)
+ 	target_link_libraries(test-apply omcicore fakebackend ${UBOX_LIBRARY})
+ 	add_test(NAME apply COMMAND test-apply)
++	find_path(LIBNL_TINY_INCLUDE netlink/netlink.h PATH_SUFFIXES libnl-tiny
++		  HINTS ${LIBNL_INCLUDE})
++	if(NOT LIBNL_TINY_INCLUDE)
++		message(FATAL_ERROR "the libnl-tiny headers are required")
++	endif()
+ 	add_executable(test-identity test/test_identity.c test/fake_kernel.c identity.c
+-		       model/model.c)
++		       apply/pon.c model/model.c)
++	target_include_directories(test-identity PRIVATE ${LIBNL_TINY_INCLUDE})
+ 	target_link_libraries(test-identity omcicore fakebackend ${UBOX_LIBRARY})
+ 	add_test(NAME identity COMMAND test-identity)
+ 	add_executable(test-ber test/test_ber.c test/fake_kernel.c ber.c optics_alarm.c
+@@ -168,19 +174,15 @@ if(OMCID_HOST)
+ 		       optics_alarm.c pm_source.c seed.c ethernet.c model/model.c)
+ 	target_link_libraries(test-pm-source omcicore fakebackend ${UBOX_LIBRARY})
+ 	add_test(NAME pm-source COMMAND test-pm-source)
+-	find_path(LIBNL_TINY_INCLUDE netlink/netlink.h PATH_SUFFIXES libnl-tiny
+-		  HINTS ${LIBNL_INCLUDE})
+-	if(NOT LIBNL_TINY_INCLUDE)
+-		message(FATAL_ERROR "the libnl-tiny headers are required")
+-	endif()
+ 	add_executable(test-runtime test/test_runtime.c test/fake_kernel.c main.c
+-		       config.c status.c swdl_store.c keys.c identity.c seed.c
++		       config.c status.c swdl_store.c keys.c identity.c session.c seed.c
+ 		       me/hooks.c
+ 		       ethernet.c ber.c optics_alarm.c pm_source.c model/model.c
+ 		       apply/apply.c apply/observe.c apply/tcrules.c
+ 		       apply/network.c apply/pon.c apply/omcc.c
+ 		       ${LIBPON_SOURCE}/names.c)
+-	target_compile_definitions(test-runtime PRIVATE OMCID_TEST)
++	target_compile_definitions(test-runtime PRIVATE OMCID_TEST
++		OMCID_SESSION_RECORD="${CMAKE_CURRENT_BINARY_DIR}/test-runtime.session")
+ 	target_include_directories(test-runtime PRIVATE ${LIBNL_TINY_INCLUDE})
+ 	target_link_libraries(test-runtime omcicore fakebackend ${UBOX_LIBRARY} m)
+ 	add_test(NAME runtime COMMAND test-runtime)
+@@ -241,6 +243,7 @@ else()
+ 		ber.c
+ 		config.c
+ 		identity.c
++		session.c
+ 		seed.c
+ 		status.c
+ 		me/hooks.c
+diff --git a/omcid/README.md b/omcid/README.md
+index 1d4e42e..6ec6ad7 100644
+--- a/omcid/README.md
++++ b/omcid/README.md
+@@ -631,6 +631,39 @@ omcid does this:
+   store a change, omcid stores it again with the next state
+   notification.
+ 
++## A start in an OLT session
++
++omcid keeps no MIB over a restart. An OLT provisions an ONU after it ranged
++it. If omcid restarts while the link stays in O5, the OLT can see no change
++and send nothing, and the next change would act on an empty MIB. So omcid
++ends the session at its start: it sends `enable 0`, and the `dev-set` that
++carries the identity and `enable 1` follows at once. The OLT ranges the ONU
++again and provisions it. The data path stops until then.
++
++| At the start of omcid | What omcid does |
++|---|---|
++| O5 or O6, link enabled | ends the session, with one log line |
++| O1 to O4 | nothing: there is no session, the OLT ranges the ONU anyway |
++| O7 | nothing: only the OLT releases the ONU |
++| link not enabled | nothing: `enable 1` starts the first session |
++
++If the OLT disables the ONU while the link stops, the kernel stays in O7.
++omcid stores that state, and the `dev-set` that starts the link carries it.
++
++The GEM ports and T-CONTs of the earlier omcid stay in the kernel. The OLT
++resets the MIB when it provisions, and the run at the end of the settle
++deletes what the new MIB does not name (section "After a MIB reset").
++
++omcid does not end a session at each restart after a crash. The file
++`/var/run/omcid.session` holds the number of sessions ended and the time of
++the last one. Only a clean stop removes the file. After 3 ends, each less
++than an hour after the one before, a start leaves the session as it is and
++logs a warning. The same holds if omcid cannot write the file. A start an
++hour after the last end, or after a clean stop, counts from 0.
++
++`status` reports the count as `session_ends`. `session_kept` is true if
++omcid started in a session and did not end it.
++
+ ## Configuration, `/etc/config/omci`
+ 
+ ```
+diff --git a/omcid/apply/pon.c b/omcid/apply/pon.c
+index 4aaf2ca..afee5e6 100644
+--- a/omcid/apply/pon.c
++++ b/omcid/apply/pon.c
+@@ -381,19 +381,15 @@ static const struct pon_notify_ops notify_ops = {
+ };
+ 
+ /**
+- * evt_read - read the notifications of the pon family
+- * @priv: the client
+- * @events: what occurred on the event socket
++ * omcid_pon_events_read - read the notifications of the pon family
++ * @pon: the client
++ * @failed: the event socket reported an error
+  *
+  * A socket error or a failed receive may lose notifications, so the
+  * client reads the kernel again.
+- *
+- * Context: the event loop.
+  */
+-static void evt_read(void *priv, unsigned int events)
++void omcid_pon_events_read(struct omcid_pon *pon, bool failed)
+ {
+-	struct omcid_pon *pon = priv;
+-	bool failed = events & OB_ERROR;
+ 	int err;
+ 
+ 	err = pon_event_process(&pon->lib);
+@@ -407,6 +403,11 @@ static void evt_read(void *priv, unsigned int events)
+ 	}
+ }
+ 
++static void evt_read(void *priv, unsigned int events)
++{
++	omcid_pon_events_read(priv, events & OB_ERROR);
++}
++
+ /**
+  * omcid_pon_open - connect to the pon family and read the device
+  * @pon: the client
+diff --git a/omcid/apply/pon.h b/omcid/apply/pon.h
+index 1d8f9b8..349d5f3 100644
+--- a/omcid/apply/pon.h
++++ b/omcid/apply/pon.h
+@@ -100,5 +100,6 @@ int omcid_pon_open(struct omcid_pon *pon, const struct omcid_pon_ops *ops,
+ 		   void *priv);
+ void omcid_pon_close(struct omcid_pon *pon);
+ int omcid_pon_dev_refresh(struct omcid_pon *pon);
++void omcid_pon_events_read(struct omcid_pon *pon, bool failed);
+ 
+ #endif
+diff --git a/omcid/identity.c b/omcid/identity.c
+index 3007da5..f747ea7 100644
+--- a/omcid/identity.c
++++ b/omcid/identity.c
+@@ -6,6 +6,11 @@
+ #include "log.h"
+ #include "omcid.h"
+ 
++static const char identity_changed[] =
++	"the identity changed, the link stops for the new one";
++static const char mib_empty[] =
++	"omcid started with an empty MIB in an OLT session, the link restarts so that the OLT provisions again";
++
+ /**
+  * disabled_load - read the disabled state that the platform stored
+  * @onu: the daemon
+@@ -97,18 +102,20 @@ void omcid_disabled_update(struct omcid *onu, uint32_t ploam)
+  * link_stop - stop an enabled link that runs with another identity
+  * @onu: the daemon
+  * @force: stop the link whatever serial number it runs with
++ * @why: the line for the log
+  *
+  * The kernel refuses a serial number or a registration id that differs from
+  * the one in use while the link is enabled. A link that runs with another
+  * serial number, or with one the kernel did not report, gets enable 0; so
+  * does any enabled link with @force, which the caller sets when the kernel
+- * refused the identity with -EBUSY (the kernel reports no registration id).
++ * refused the identity with -EBUSY (the kernel reports no registration id)
++ * and to end a session of the OLT.
+  * The platform first stores whether that link is in O7, so the dev-set that
+  * starts the link again carries the disabled state of the link that stopped.
+  *
+  * Return: 0, or -1 when the kernel refused.
+  */
+-static int link_stop(struct omcid *onu, bool force)
++static int link_stop(struct omcid *onu, bool force, const char *why)
+ {
+ 	struct pon_caps *caps = &onu->pon.caps;
+ 	struct pon_dev_config cfg = {
+@@ -126,12 +133,34 @@ static int link_stop(struct omcid *onu, bool force)
+ 		onu->disabled.seen = onu->disabled.stored;
+ 	omcid_disabled_update(onu, caps->ploam);
+ 	if (pon_dev_set(&onu->pon.lib, &cfg)) {
+-		LOG_E("dev-set enable 0 for a new identity refused: %s",
++		LOG_E("dev-set enable 0 refused: %s",
+ 		      pon_error(&onu->pon.lib));
+ 		return -1;
+ 	}
+ 	caps->enable = 0;
+-	LOG_N("the identity changed, the link stops for the new one");
++	LOG_N("%s", why);
++	return 0;
++}
++
++/**
++ * omcid_session_end - stop the link to end the session of the OLT
++ * @onu: the daemon
++ *
++ * The next omcid_identity_apply() starts the link again. The OLT can disable
++ * the ONU while the link stops. The kernel stays in O7 then, so the
++ * notifications are read and the platform stores the disabled state, which
++ * the request that starts the link carries.
++ *
++ * Return: 0, or -1 when the kernel refused.
++ */
++int omcid_session_end(struct omcid *onu)
++{
++	disabled_load(onu);
++	if (link_stop(onu, true, mib_empty))
++		return -1;
++	omcid_pon_events_read(&onu->pon, false);
++	if (onu->pon.caps.ploam == PON_PLOAM_STATE_O7)
++		disabled_store(onu, true);
+ 	return 0;
+ }
+ 
+@@ -155,7 +184,7 @@ static int identity_send(struct omcid *onu, struct pon_dev_config *cfg)
+ 	ret = pon_dev_set(&onu->pon.lib, cfg);
+ 	if (ret != -EBUSY || !onu->pon.caps.enable)
+ 		return ret;
+-	if (link_stop(onu, true))
++	if (link_stop(onu, true, identity_changed))
+ 		return ret;
+ 	disabled_fill(onu, cfg);
+ 	return pon_dev_set(&onu->pon.lib, cfg);
+@@ -218,7 +247,7 @@ int omcid_identity_apply(struct omcid *onu)
+ 		return -1;
+ 	}
+ 	disabled_load(onu);
+-	if (link_stop(onu, false))
++	if (link_stop(onu, false, identity_changed))
+ 		return -1;
+ 	memcpy(cfg.serial, onu->cfg.serial, PON_SERIAL_LEN);
+ 	credential_fill(onu, &cfg);
+diff --git a/omcid/main.c b/omcid/main.c
+index 89292b5..fba2732 100644
+--- a/omcid/main.c
++++ b/omcid/main.c
+@@ -669,8 +669,8 @@ static void poll_cb(void *priv)
+  * @level: the log threshold, or -1 for the one the configuration names
+  *
+  * Reads the configuration, owns the PON device and its OMCI channel,
+- * seeds the MIB, publishes the omci object and hands the identity to the
+- * kernel.
++ * seeds the MIB, publishes the omci object, ends an OLT session the new MIB
++ * does not match and hands the identity to the kernel.
+  *
+  * Return: 0, or -1 when the daemon cannot serve.
+  */
+@@ -731,6 +731,7 @@ int omcid_start(struct omcid *onu, const char *package, unsigned int flags,
+ 
+ 	omcid_status_init(onu);
+ 
++	omcid_session_renew(onu);
+ 	if (omcid_identity_apply(onu))
+ 		return -1;
+ 	pon_alarms(&onu->pon, onu->pon.alarms);
+@@ -756,6 +757,7 @@ void omcid_stop(struct omcid *onu)
+ 	omcid_pon_close(&onu->pon);
+ 	apply_done(onu);
+ 	omci_free(&onu->omci);
++	omcid_session_record_clear();
+ 	ob_done();
+ }
+ 
+diff --git a/omcid/omcid.h b/omcid/omcid.h
+index 9b7aef0..e996312 100644
+--- a/omcid/omcid.h
++++ b/omcid/omcid.h
+@@ -30,6 +30,8 @@
+ #define OMCID_OMCC_RETRY_MAX_MS	30000
+ #define OMCID_FRAME_RING	64
+ #define OMCID_IPHOST_MAC_OFFSET	2
++#define OMCID_SESSION_ENDS_MAX	3
++#define OMCID_SESSION_WINDOW_MS	3600000
+ 
+ /**
+  * struct omcid_frame - a PDU in the ring the frames method reads
+@@ -112,6 +114,9 @@ struct omcid_fec {
+  * @omcc_open: the daemon owns the OMCI channel
+  * @reboot_pending: a reboot waits for the queues to drain
+  * @mib_reset_seen: the OLT reset the MIB since the start
++ * @session_ends: the OLT sessions omcid ended since the last clean stop, see
++ *		  omcid_session_renew()
++ * @session_kept: omcid started in an OLT session and did not end it
+  * @veip_derived: the VEIP device follows the data interface of the PON
+  *		  device
+  * @olt_vendor_changed: the Set of the OLT-G (ITU-T G.988 clause 9.12.2) in
+@@ -153,6 +158,8 @@ struct omcid {
+ 	bool omcc_open;
+ 	bool reboot_pending;
+ 	bool mib_reset_seen;
++	unsigned int session_ends;
++	bool session_kept;
+ 	bool veip_derived;
+ 	bool olt_vendor_changed;
+ 	uint32_t nokia_avc_ticks;
+@@ -170,6 +177,9 @@ void omcid_hooks_register(struct omcid *onu);
+ void omcid_olt_quirks_reapply(struct omcid *onu);
+ void omcid_alarms_apply(struct omcid *onu, uint32_t alarms);
+ int omcid_identity_apply(struct omcid *onu);
++int omcid_session_end(struct omcid *onu);
++void omcid_session_renew(struct omcid *onu);
++void omcid_session_record_clear(void);
+ void omcid_disabled_update(struct omcid *onu, uint32_t ploam);
+ void omcid_uni_link_set(struct omcid *onu, uint16_t instance, bool up,
+ 			uint8_t config_ind);
+diff --git a/omcid/session.c b/omcid/session.c
+new file mode 100644
+index 0000000..5460193
+--- /dev/null
++++ b/omcid/session.c
+@@ -0,0 +1,102 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Copyright (C) 2026 John Crispin <john@phrozen.org> */
++#include <errno.h>
++#include <inttypes.h>
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "log.h"
++#include "omcid.h"
++
++#ifndef OMCID_SESSION_RECORD
++#define OMCID_SESSION_RECORD	"/var/run/omcid.session"
++#endif
++
++struct session_record {
++	unsigned int ends;
++	uint64_t last;
++};
++
++static void record_read(struct session_record *record, uint64_t now)
++{
++	FILE *file = fopen(OMCID_SESSION_RECORD, "r");
++	int matched;
++
++	memset(record, 0, sizeof(*record));
++	if (!file)
++		return;
++	matched = fscanf(file, "%u %" SCNu64, &record->ends, &record->last);
++	fclose(file);
++	if (matched != 2 || now - record->last >= OMCID_SESSION_WINDOW_MS)
++		record->ends = 0;
++}
++
++static int record_write(const struct session_record *record)
++{
++	FILE *file = fopen(OMCID_SESSION_RECORD, "w");
++	int written;
++
++	if (!file)
++		return -1;
++	written = fprintf(file, "%u %" PRIu64 "\n", record->ends, record->last);
++	if (fclose(file) || written < 0)
++		return -1;
++	return 0;
++}
++
++/**
++ * omcid_session_renew - end an OLT session that omcid has no MIB for
++ * @onu: the daemon, at its start, before omcid_identity_apply()
++ *
++ * An OLT provisions an ONU after it ranged it. A daemon that starts in O5 or
++ * O6 has a new MIB, but the OLT sees no change and sends nothing. The link
++ * stops here, and the identity request that follows starts it again. No other
++ * state has a session to end. In O7 only the OLT releases the ONU. A link
++ * that is not enabled stays as it is.
++ *
++ * A daemon that crashes comes back at the rate of the process manager. The
++ * number of sessions ended goes into a file, which only a clean stop removes.
++ * After OMCID_SESSION_ENDS_MAX ends, less than OMCID_SESSION_WINDOW_MS apart,
++ * the session stays.
++ */
++void omcid_session_renew(struct omcid *onu)
++{
++	const struct pon_caps *caps = &onu->pon.caps;
++	struct session_record record;
++	uint64_t now = omcid_now();
++
++	record_read(&record, now);
++	onu->session_ends = record.ends;
++	if (omcid_pon_dev_refresh(&onu->pon) || !caps->enable ||
++	    !onu->cfg.serial_set)
++		return;
++	if (caps->ploam != PON_PLOAM_STATE_O5 &&
++	    caps->ploam != PON_PLOAM_STATE_O6)
++		return;
++	onu->session_kept = true;
++	if (record.ends >= OMCID_SESSION_ENDS_MAX) {
++		LOG_W("the MIB is empty, but omcid ended %u OLT sessions after crashes, this one stays",
++		      record.ends);
++		return;
++	}
++	record.ends++;
++	record.last = now;
++	if (record_write(&record)) {
++		LOG_E("cannot write %s, the OLT session stays with an empty MIB: %s",
++		      OMCID_SESSION_RECORD, strerror(errno));
++		return;
++	}
++	if (omcid_session_end(onu))
++		return;
++	onu->session_ends = record.ends;
++	onu->session_kept = false;
++}
++
++/**
++ * omcid_session_record_clear - forget the sessions ended, at a clean stop
++ */
++void omcid_session_record_clear(void)
++{
++	unlink(OMCID_SESSION_RECORD);
++}
+diff --git a/omcid/status.c b/omcid/status.c
+index 5ff061e..941c1c1 100644
+--- a/omcid/status.c
++++ b/omcid/status.c
+@@ -751,6 +751,8 @@ static int status_cb(void *priv, const struct ob_req *req, struct ob_msg *reply)
+ 	ob_msg_u8(msg, "extended_seen", onu->omci.extended_seen);
+ 	ob_msg_u32(msg, "notifications_pending", onu->omci.notify_count);
+ 	ob_msg_u8(msg, "mib_reset_seen", onu->mib_reset_seen);
++	ob_msg_u32(msg, "session_ends", onu->session_ends);
++	ob_msg_u8(msg, "session_kept", onu->session_kept);
+ 
+ 	table = ob_msg_table_open(msg, "device");
+ 	ob_msg_u32(msg, "id", caps->dev_id);
+diff --git a/omcid/test/fake_kernel.c b/omcid/test/fake_kernel.c
+index ffcaac7..31c7302 100644
+--- a/omcid/test/fake_kernel.c
++++ b/omcid/test/fake_kernel.c
+@@ -264,6 +264,8 @@ int pon_dev_set(struct pon *pon, const struct pon_dev_config *cfg)
+ 		       cfg->registration_id_len);
+ 		fake.regid_len = cfg->registration_id_len;
+ 	}
++	if ((cfg->has & PON_DEV_F_ENABLE) && fake.link_enabled && !cfg->enable)
++		fake.stop_pending = true;
+ 	if (cfg->has & PON_DEV_F_ENABLE)
+ 		fake.link_enabled = cfg->enable;
+ 	return 0;
+@@ -1565,13 +1567,22 @@ int pon_event_fd(const struct pon *pon)
+  * pon_event_process - read the notifications, or fail as an overrun does
+  * @pon: the client
+  *
++ * Reports the activation states of a link that stopped.
++ *
+  * Return: 0, or fake.event_err once.
+  */
+ int pon_event_process(struct pon *pon)
+ {
++	struct pon_dev_info dev = fake.devs[0];
+ 	int err = fake.event_err;
++	unsigned int i;
+ 
+ 	fake.event_err = 0;
++	for (i = 0; fake.stop_pending && i < fake.n_stop_ploam; i++) {
++		dev.ploam = fake.stop_ploam[i];
++		pon->ops->ploam(pon, &dev);
++	}
++	fake.stop_pending = false;
+ 	return err;
+ }
+ 
+diff --git a/omcid/test/fake_kernel.h b/omcid/test/fake_kernel.h
+index b755536..bd32c44 100644
+--- a/omcid/test/fake_kernel.h
++++ b/omcid/test/fake_kernel.h
+@@ -14,6 +14,7 @@
+ #define FAKE_TCONTS		32
+ #define FAKE_GEMS		32
+ #define FAKE_MAPS		MODEL_MAPPER_RULES_MAX
++#define FAKE_STOP_PLOAM		2
+ #define FAKE_LINKS		160
+ #define FAKE_LOG		256
+ #define FAKE_LOG_LEN		48
+@@ -131,6 +132,9 @@ struct fake_gem {
+  * @regid: the registration id the last dev-set with one carried
+  * @regid_len: the length of @regid, 0 for none
+  * @mode: the mode the last dev-set with one carried
++ * @stop_ploam: the activation states a link reports when it stops
++ * @n_stop_ploam: the number of entries of @stop_ploam
++ * @stop_pending: @stop_ploam waits for pon_event_process()
+  * @n_dev_set: how many dev-set requests the fake took
+  * @dev_set: the last dev-set request the fake took
+  * @n_fec_get: how many times the FEC counters were read
+@@ -194,6 +198,9 @@ struct fake_kernel {
+ 	uint8_t regid[PON_REGID_MAX];
+ 	size_t regid_len;
+ 	uint32_t mode;
++	uint32_t stop_ploam[FAKE_STOP_PLOAM];
++	unsigned int n_stop_ploam;
++	bool stop_pending;
+ 	unsigned int n_dev_set;
+ 	struct pon_dev_config dev_set;
+ 	unsigned int n_fec_get;
+diff --git a/omcid/test/test_runtime.c b/omcid/test/test_runtime.c
+index ca8fa6e..f5a6b04 100644
+--- a/omcid/test/test_runtime.c
++++ b/omcid/test/test_runtime.c
+@@ -8,7 +8,14 @@
+  * PON device notifications and the bus methods.
+  */
+ #include <errno.h>
++#include <inttypes.h>
++#include <stdio.h>
+ #include <string.h>
++#include <sys/stat.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <libubox/utils.h>
+ 
+ #include "omcid.h"
+ #include "seed.h"
+@@ -609,6 +616,185 @@ static void t_ploam(uint32_t ploam)
+ 	fake.pon->ops->ploam(fake.pon, &dev);
+ }
+ 
++static void t_session_start(uint32_t ploam, uint8_t enable)
++{
++	static const uint8_t serial[PON_SERIAL_LEN] = {
++		'A', 'D', 'T', 'N', 0, 0, 0, 1
++	};
++	struct pon_dev_info *dev;
++
++	fake_reset();
++	fake_backend_reset();
++	memset(onu, 0, sizeof(*onu));
++	t_config();
++	dev = t_dev(T_DEV_ID, ploam);
++	dev->mode = PON_MODE_GPON;
++	dev->enable = enable;
++	dev->has |= PON_DEV_F_ENABLE | PON_DEV_F_SERIAL;
++	memcpy(dev->serial, serial, sizeof(serial));
++	fake.link_enabled = enable;
++	memcpy(fake.serial, dev->serial, PON_SERIAL_LEN);
++	fake.serial_set = true;
++	fake.stop_ploam[0] = PON_PLOAM_STATE_O2;
++	fake.stop_ploam[1] = PON_PLOAM_STATE_O1;
++	fake.n_stop_ploam = 2;
++}
++
++static void t_record_write(unsigned int ends, uint64_t age)
++{
++	FILE *file = fopen(OMCID_SESSION_RECORD, "w");
++
++	CHECK(file);
++	if (!file)
++		return;
++	fprintf(file, "%u %" PRIu64 "\n", ends, omcid_now() - age);
++	fclose(file);
++}
++
++static void t_session_crash(void)
++{
++	char copy[64] = "";
++	FILE *file = fopen(OMCID_SESSION_RECORD, "r");
++
++	CHECK(file && fgets(copy, sizeof(copy), file));
++	if (file)
++		fclose(file);
++	t_stop();
++	file = fopen(OMCID_SESSION_RECORD, "w");
++	CHECK(file);
++	if (!file)
++		return;
++	fputs(copy, file);
++	fclose(file);
++}
++
++static void test_session_renew(void)
++{
++	static const uint32_t states[] = {
++		PON_PLOAM_STATE_O5, PON_PLOAM_STATE_O6,
++	};
++	const struct fake_field *field;
++	struct ob_msg reply;
++	unsigned int i;
++
++	unlink(OMCID_SESSION_RECORD);
++	for (i = 0; i < ARRAY_SIZE(states); i++) {
++		t_session_start(states[i], 1);
++		CHECK_EQ(omcid_start(onu, "omci", 0, -1), 0);
++		CHECK_EQ(fake.n_dev_set, 2);
++		CHECK_EQ(fake.refusals, 0);
++		CHECK_EQ(fake.dev_set.enable, 1);
++		CHECK(!(fake.dev_set.has & PON_DEV_F_DISABLED));
++		CHECK(fake.link_enabled);
++		CHECK_EQ(fake_backend.logs[LOG_NOTICE], 1);
++		CHECK(fake_log_has("<5>omcid started with an empty MIB in an OLT session"));
++		CHECK_EQ(onu->pon.caps.ploam, PON_PLOAM_STATE_O1);
++		CHECK(!onu->operational);
++		CHECK_EQ(fake_method_call("status", NULL, &reply), 0);
++		field = fake_msg_find(&reply, "session_ends");
++		CHECK(field && field->value == 1);
++		field = fake_msg_find(&reply, "session_kept");
++		CHECK(field && !field->value);
++		t_stop();
++		CHECK(access(OMCID_SESSION_RECORD, F_OK));
++	}
++}
++
++static void test_session_absent(void)
++{
++	static const uint32_t states[] = {
++		PON_PLOAM_STATE_UNKNOWN, PON_PLOAM_STATE_O1,
++		PON_PLOAM_STATE_O2, PON_PLOAM_STATE_O3,
++		PON_PLOAM_STATE_O4, PON_PLOAM_STATE_O7,
++	};
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(states); i++) {
++		t_session_start(states[i], 1);
++		CHECK_EQ(omcid_start(onu, "omci", 0, -1), 0);
++		CHECK_EQ(fake.n_dev_set, 1);
++		CHECK_EQ(fake.dev_set.enable, 1);
++		CHECK_EQ(onu->session_ends, 0);
++		CHECK(!onu->session_kept);
++		t_stop();
++	}
++
++	t_session_start(PON_PLOAM_STATE_O5, 0);
++	CHECK_EQ(omcid_start(onu, "omci", 0, -1), 0);
++	CHECK_EQ(fake.n_dev_set, 1);
++	CHECK_EQ(onu->session_ends, 0);
++	t_stop();
++}
++
++static void test_session_disabled(void)
++{
++	t_session_start(PON_PLOAM_STATE_O5, 1);
++	fake.stop_ploam[0] = PON_PLOAM_STATE_O7;
++	fake.n_stop_ploam = 1;
++	CHECK_EQ(omcid_start(onu, "omci", 0, -1), 0);
++	CHECK_EQ(fake.n_dev_set, 2);
++	CHECK_EQ(fake.dev_set.enable, 1);
++	CHECK(fake.dev_set.has & PON_DEV_F_DISABLED);
++	CHECK_EQ(fake_backend.onu_disabled, 1);
++	t_stop();
++
++	t_session_start(PON_PLOAM_STATE_O5, 1);
++	fake_backend.onu_disabled = true;
++	CHECK_EQ(omcid_start(onu, "omci", 0, -1), 0);
++	CHECK_EQ(fake.n_dev_set, 2);
++	CHECK(!(fake.dev_set.has & PON_DEV_F_DISABLED));
++	CHECK_EQ(fake_backend.onu_disabled, 0);
++	t_stop();
++}
++
++static void test_session_crash_loop(void)
++{
++	unsigned int i;
++
++	unlink(OMCID_SESSION_RECORD);
++	for (i = 1; i <= OMCID_SESSION_ENDS_MAX; i++) {
++		t_session_start(PON_PLOAM_STATE_O5, 1);
++		CHECK_EQ(omcid_start(onu, "omci", 0, -1), 0);
++		CHECK_EQ(fake.n_dev_set, 2);
++		CHECK_EQ(onu->session_ends, i);
++		t_session_crash();
++	}
++
++	t_session_start(PON_PLOAM_STATE_O5, 1);
++	CHECK_EQ(omcid_start(onu, "omci", 0, -1), 0);
++	CHECK_EQ(fake.n_dev_set, 1);
++	CHECK_EQ(onu->session_ends, OMCID_SESSION_ENDS_MAX);
++	CHECK(onu->session_kept);
++	CHECK_EQ(fake_backend.logs[LOG_WARNING], 1);
++	t_stop();
++
++	t_session_start(PON_PLOAM_STATE_O5, 1);
++	CHECK_EQ(omcid_start(onu, "omci", 0, -1), 0);
++	CHECK_EQ(fake.n_dev_set, 2);
++	CHECK_EQ(onu->session_ends, 1);
++	t_stop();
++
++	t_record_write(OMCID_SESSION_ENDS_MAX, OMCID_SESSION_WINDOW_MS);
++	t_session_start(PON_PLOAM_STATE_O5, 1);
++	CHECK_EQ(omcid_start(onu, "omci", 0, -1), 0);
++	CHECK_EQ(fake.n_dev_set, 2);
++	CHECK_EQ(onu->session_ends, 1);
++	t_stop();
++}
++
++static void test_session_no_record(void)
++{
++	unlink(OMCID_SESSION_RECORD);
++	CHECK_EQ(mkdir(OMCID_SESSION_RECORD, 0755), 0);
++	t_session_start(PON_PLOAM_STATE_O5, 1);
++	CHECK_EQ(omcid_start(onu, "omci", 0, -1), 0);
++	CHECK_EQ(fake.n_dev_set, 1);
++	CHECK(onu->session_kept);
++	CHECK_EQ(fake_backend.logs[LOG_ERR], 1);
++	t_stop();
++	rmdir(OMCID_SESSION_RECORD);
++}
++
+ static void test_omcc_gpon(void)
+ {
+ 	struct mib_inst *ani;
+@@ -1055,6 +1241,11 @@ int main(void)
+ 	test_ploam_reboot();
+ 	test_ploam_ber();
+ 	test_dev_returns();
++	test_session_renew();
++	test_session_absent();
++	test_session_disabled();
++	test_session_crash_loop();
++	test_session_no_record();
+ 	test_omcc_gpon();
+ 	test_omcc_reopen();
+ 	test_resync_devices();
+-- 
+2.34.1
+

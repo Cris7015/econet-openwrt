@@ -1,0 +1,1115 @@
+From f7d4ba7c31ccd9ef86720b874fb2f6fdaefcb6e2 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 13:36:59 +0100
+Subject: [PATCH] omcid: do not give a G-PON GEM port the OMCI key ring
+
+ITU-T G.988 clause 9.2.3 defines the encryption key ring of a GEM port
+network CTP in G.987 systems only. On G-PON the Encrypted_Port-ID PLOAM
+message turns the encryption of a port on, and the EN751221 driver ignores
+the key ring.
+
+An OLT can write the attribute on a G-PON ONU all the same: the Adtran
+SDX 6324 sets it from 0 to 3 when it turns encryption on. The pon family
+cannot change the key ring of a GEM port that exists, so omcid deleted the
+port and created it again. That stopped the data path and set the counters
+of the port to 0, for a setting without effect.
+
+Give model_build() the TC layer and leave the key ring at 0 on G.984. The
+MIB keeps the value of the OLT.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/README.md         |  14 ++-
+ omcid/apply/apply.c     |   3 +-
+ omcid/model/model.c     |  17 ++--
+ omcid/model/model.h     |   3 +-
+ omcid/status.c          |   6 +-
+ omcid/test/test_apply.c |  28 ++++++
+ omcid/test/test_model.c | 218 ++++++++++++++++++++++------------------
+ 7 files changed, 174 insertions(+), 115 deletions(-)
+
+diff --git a/omcid/README.md b/omcid/README.md
+index 803d6ab..c77918c 100644
+--- a/omcid/README.md
++++ b/omcid/README.md
+@@ -437,11 +437,15 @@ alarms and attribute value changes queued until then. The reconciler runs
+ from O5 on in every mode.
+ 
+ The encryption state of a GEM port network CTP (attribute 8) follows the
+-key ring (attribute 10) in every mode. A G.984 OLT leaves the key ring at
+-0 and turns the encryption of a port on with the Encrypted_Port-ID PLOAM
+-message, which the MAC driver handles. The `pon` family reports no
+-encryption state of a GEM port, so attribute 8 reads 0 then, its default
+-in ITU-T G.988 clause 9.2.3.
++key ring (attribute 10) in every mode. A G.984 OLT turns the encryption of
++a port on with the Encrypted_Port-ID PLOAM message, which the MAC driver
++handles. The `pon` family reports no encryption state of a GEM port, so
++attribute 8 reads 0, its default in ITU-T G.988 clause 9.2.3, while the OLT
++leaves the key ring at 0.
++
++ITU-T G.988 clause 9.2.3 defines the key ring in G.987 systems only. The
++MIB of a G-PON ONU keeps the value an OLT writes. The GEM port of the
++kernel gets key ring 0, so a new value does not replace the GEM port.
+ 
+ The `pon` family has no counter of BIP errors, the source of signal fail
+ and signal degrade in ITU-T G.984.3 clause 11.1.2, so a G-PON ONU raises
+diff --git a/omcid/apply/apply.c b/omcid/apply/apply.c
+index 44c1952..5a59e31 100644
+--- a/omcid/apply/apply.c
++++ b/omcid/apply/apply.c
+@@ -2127,7 +2127,8 @@ int apply_run(struct omcid *onu)
+ 
+ 	apply->stats.commits++;
+ 	apply->run_hash = APPLY_HASH_BASIS;
+-	model_build(&onu->omci.mib, &onu->cfg, &apply->desired);
++	model_build(&onu->omci.mib, &onu->cfg, onu->omci.tc_layer,
++		    &apply->desired);
+ 	tcrules_compile(&apply->desired, &apply->filters);
+ 	tcrules_devices_compile(&apply->desired, &apply->plan);
+ 	if (!apply->settling)
+diff --git a/omcid/model/model.c b/omcid/model/model.c
+index 1a0fad2..8a7515e 100644
+--- a/omcid/model/model.c
++++ b/omcid/model/model.c
+@@ -301,21 +301,24 @@ static bool police_of(struct mib *mib, uint16_t td_id,
+ /**
+  * gems_collect - the GEM ports of the MIB
+  * @mib: the MIB
++ * @tc_layer: the TC layer of the PON
+  * @desired: the desired state, with its T-CONTs and schedulers
+  *
+  * A GEM port with a direction of 0 is bidirectional. One with an unknown
+  * key ring is not live; the broadcast key ring is served with the keys of
+  * the ME 332 broadcast key table; neither is an upstream one without a
+  * T-CONT, nor one on a T-CONT the reconciler does not set (an index of
+- * MODEL_TCONT_MAX or above).
++ * MODEL_TCONT_MAX or above). ITU-T G.988 clause 9.2.3 defines the key ring
++ * in G.987 systems only, so a G.984 GEM port has none.
+  */
+-static void gems_collect(struct mib *mib, struct desired *desired)
++static void gems_collect(struct mib *mib, enum omci_tc_layer tc_layer,
++			 struct desired *desired)
+ {
+ 	struct mib_inst *inst;
+ 
+ 	mib_for_each_inst(mib, inst) {
+ 		struct model_gem *gem;
+-		uint32_t dir, ring;
++		uint32_t dir, ring = PON_GEM_KEY_RING_NONE;
+ 
+ 		if (inst->class_id != ME_CLASS_GEM_CTP)
+ 			continue;
+@@ -331,7 +334,8 @@ static void gems_collect(struct mib *mib, struct desired *desired)
+ 		gem->dir = dir ? dir : GEM_DIR_BIDIR;
+ 		gem->tcont_index = tcont_index_of(desired,
+ 						  mib_attr_uint(inst, 2));
+-		ring = mib_attr_uint(inst, 10);
++		if (tc_layer != OMCI_TC_LAYER_G984)
++			ring = mib_attr_uint(inst, 10);
+ 		gem->key_ring = ring;
+ 		gem->state = GEM_STATE_LIVE;
+ 		if (ring > PON_GEM_KEY_RING_UNICAST_DOWNSTREAM)
+@@ -2703,6 +2707,7 @@ bool model_port_gem_bridged(const struct desired *desired,
+  * model_build - derive the desired system state from the MIB
+  * @mib: the MIB
+  * @cfg: the board profile, for the UNI devices
++ * @tc_layer: the TC layer of the PON, for the key rings
+  * @out: the result, overwritten
+  *
+  * The model is a pure function of the managed entities the OLT created;
+@@ -2718,7 +2723,7 @@ bool model_port_gem_bridged(const struct desired *desired,
+  * remain.
+  */
+ void model_build(struct mib *mib, const struct omcid_config *cfg,
+-		 struct desired *out)
++		 enum omci_tc_layer tc_layer, struct desired *out)
+ {
+ 	struct mib_inst *inst;
+ 	unsigned int pbit;
+@@ -2730,7 +2735,7 @@ void model_build(struct mib *mib, const struct omcid_config *cfg,
+ 		 cfg->veip_device);
+ 	tconts_collect(mib, out);
+ 	scheds_collect(mib, out);
+-	gems_collect(mib, out);
++	gems_collect(mib, tc_layer, out);
+ 	locks_collect(mib, out);
+ 	if (out->onu_locked)
+ 		return;
+diff --git a/omcid/model/model.h b/omcid/model/model.h
+index 18680d5..8851fdc 100644
+--- a/omcid/model/model.h
++++ b/omcid/model/model.h
+@@ -12,6 +12,7 @@
+ 
+ #include "config.h"
+ #include "omci/mib.h"
++#include "omci/omci.h"
+ #include "omci/tables.h"
+ 
+ #define MODEL_TCONT_MAX		32
+@@ -809,7 +810,7 @@ struct desired {
+ };
+ 
+ void model_build(struct mib *mib, const struct omcid_config *cfg,
+-		 struct desired *out);
++		 enum omci_tc_layer tc_layer, struct desired *out);
+ bool model_map_equal(const struct model_map *first,
+ 		     const struct model_map *second);
+ const struct model_gem *model_gem_find(const struct desired *desired,
+diff --git a/omcid/status.c b/omcid/status.c
+index eb9af2d..5ff061e 100644
+--- a/omcid/status.c
++++ b/omcid/status.c
+@@ -674,7 +674,8 @@ static int model_cb(void *priv, const struct ob_req *req, struct ob_msg *reply)
+ {
+ 	struct omcid *onu = priv;
+ 
+-	model_build(&onu->omci.mib, &onu->cfg, &model_des);
++	model_build(&onu->omci.mib, &onu->cfg, onu->omci.tc_layer,
++		    &model_des);
+ 	tcrules_compile(&model_des, &model_filters);
+ 	tcrules_devices_compile(&model_des, &model_plan);
+ 	msg = reply;
+@@ -701,7 +702,8 @@ static int audit_cb(void *priv, const struct ob_req *req, struct ob_msg *reply)
+ 	struct omcid *onu = priv;
+ 	int mismatches;
+ 
+-	model_build(&onu->omci.mib, &onu->cfg, &onu->apply.desired);
++	model_build(&onu->omci.mib, &onu->cfg, onu->omci.tc_layer,
++		    &onu->apply.desired);
+ 	mismatches = apply_audit(onu);
+ 	if (mismatches < 0)
+ 		return mismatches;
+diff --git a/omcid/test/test_apply.c b/omcid/test/test_apply.c
+index 60030fa..32267bd 100644
+--- a/omcid/test/test_apply.c
++++ b/omcid/test/test_apply.c
+@@ -369,6 +369,33 @@ static void test_change_audit(void)
+ 	mib_clear(fx_mib);
+ }
+ 
++static void test_change_key_ring(void)
++{
++	struct mib_inst *port;
++
++	setup();
++	onu.omci.tc_layer = OMCI_TC_LAYER_G984;
++	sfu_fill();
++	CHECK_EQ(apply_run(&onu), 0);
++	port = mib_inst_find(fx_mib, ME_CLASS_GEM_CTP,
++			     onu.apply.desired.gems[0].me_id);
++	fake.n_log = 0;
++
++	attr(port, 10, PON_GEM_KEY_RING_UNICAST_DOWNSTREAM);
++	apply_activity(&onu, true);
++	fake_timer_fire(onu.apply.quiet_timer);
++	CHECK_EQ(fake.n_log, 0);
++
++	onu.omci.tc_layer = OMCI_TC_LAYER_G987;
++	apply_activity(&onu, true);
++	fake_timer_fire(onu.apply.quiet_timer);
++	CHECK_EQ(fake_log_count("gem-del"), 1);
++	CHECK_EQ(fake_log_count("gem-new"), 1);
++	CHECK_EQ(fake.gems[0].key_ring, PON_GEM_KEY_RING_UNICAST_DOWNSTREAM);
++	CHECK_EQ(apply_audit(&onu), 0);
++	mib_clear(fx_mib);
++}
++
+ static void test_change_limits(void)
+ {
+ 	struct mib_inst *mapper;
+@@ -1477,6 +1504,7 @@ int main(void)
+ 	test_change_recreate();
+ 	test_change_delete();
+ 	test_change_audit();
++	test_change_key_ring();
+ 	test_change_limits();
+ 	test_mcast();
+ 	test_veip_flood();
+diff --git a/omcid/test/test_model.c b/omcid/test/test_model.c
+index 5f761ee..e77476c 100644
+--- a/omcid/test/test_model.c
++++ b/omcid/test/test_model.c
+@@ -241,7 +241,7 @@ static void test_sched_strict(void)
+ 	unsigned int i;
+ 
+ 	mib_fill(SCHED_POLICY_STRICT);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 
+ 	CHECK_EQ(des.n_tconts, 1);
+ 	CHECK_EQ(des.tconts[0].index, 1);
+@@ -279,26 +279,43 @@ static void test_key_ring(void)
+ 
+ 	mib_fill(SCHED_POLICY_STRICT);
+ 	gem = mib_inst_find(fx_mib, ME_CLASS_GEM_CTP, 1);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.gems[0].key_ring, PON_GEM_KEY_RING_UNICAST);
+ 	CHECK_EQ(des.gems[0].state, GEM_STATE_LIVE);
+ 
+ 	attr(gem, 10, PON_GEM_KEY_RING_UNICAST_DOWNSTREAM);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.gems[0].key_ring, PON_GEM_KEY_RING_UNICAST_DOWNSTREAM);
+ 	CHECK_EQ(des.gems[0].state, GEM_STATE_LIVE);
+ 
+ 	attr(gem, 10, PON_GEM_KEY_RING_BROADCAST);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.gems[0].key_ring, PON_GEM_KEY_RING_BROADCAST);
+ 	CHECK_EQ(des.gems[0].state, GEM_STATE_LIVE);
+ 
+ 	attr(gem, 10, PON_GEM_KEY_RING_UNICAST_DOWNSTREAM + 1);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.gems[0].state, GEM_STATE_UNSUPPORTED_KEY_RING);
+ 	mib_clear(fx_mib);
+ }
+ 
++static void test_key_ring_g984(void)
++{
++	struct mib_inst *gem;
++	struct desired des;
++	unsigned int ring;
++
++	mib_fill(SCHED_POLICY_STRICT);
++	gem = mib_inst_find(fx_mib, ME_CLASS_GEM_CTP, 1);
++	for (ring = 0; ring <= PON_GEM_KEY_RING_UNICAST_DOWNSTREAM + 1; ring++) {
++		attr(gem, 10, ring);
++		model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G984, &des);
++		CHECK_EQ(des.gems[0].key_ring, PON_GEM_KEY_RING_NONE);
++		CHECK_EQ(des.gems[0].state, GEM_STATE_LIVE);
++	}
++	mib_clear(fx_mib);
++}
++
+ /**
+  * test_tcont_beyond - a GEM port on a T-CONT the reconciler does not set
+  *
+@@ -315,13 +332,13 @@ static void test_tcont_beyond(void)
+ 	attr(inst(ME_CLASS_TCONT, 0x8000 | MODEL_TCONT_MAX), 1, 1100);
+ 	gem = mib_inst_find(fx_mib, ME_CLASS_GEM_CTP, 1);
+ 	attr(gem, 2, 0x8000 | MODEL_TCONT_MAX);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.gems[0].tcont_index, MODEL_TCONT_MAX);
+ 	CHECK_EQ(des.gems[0].state, GEM_STATE_UNSUPPORTED_TCONT);
+ 	CHECK_EQ(des.n_maps, 0);
+ 
+ 	attr(gem, 3, GEM_DIR_DOWNSTREAM);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.gems[0].state, GEM_STATE_LIVE);
+ 	mib_clear(fx_mib);
+ }
+@@ -339,7 +356,7 @@ static void test_sched_wrr(void)
+ 	unsigned int i;
+ 
+ 	mib_fill(SCHED_POLICY_WRR);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 
+ 	CHECK_EQ(des.n_scheds, 1);
+ 	CHECK_EQ(des.scheds[0].nstrict, 0);
+@@ -372,12 +389,12 @@ static void test_sched_tcont_policy(void)
+ 	for (i = 0; i < 8; i++)
+ 		attr(mib_inst_find(fx_mib, ME_CLASS_PRIORITY_QUEUE, 0x8008 + i),
+ 		     7, 0);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.n_scheds, 1);
+ 	CHECK_EQ(des.scheds[0].nstrict, 0);
+ 
+ 	attr(tcont, TCONT_POLICY, SCHED_POLICY_STRICT);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.scheds[0].nstrict, 8);
+ 	mib_clear(fx_mib);
+ }
+@@ -403,13 +420,13 @@ static void test_sched_vendor_seed(void)
+ 	for (i = 0; i < 8; i++)
+ 		attr(mib_inst_find(fx_mib, ME_CLASS_PRIORITY_QUEUE, 0x8008 + i),
+ 		     7, 0);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.scheds[0].nstrict, 8);
+ 
+ 	for (i = 4; i < 8; i++)
+ 		attr(mib_inst_find(fx_mib, ME_CLASS_PRIORITY_QUEUE, 0x8008 + i),
+ 		     7, 0x8001);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.scheds[0].nstrict, 4);
+ 	tcrules_ets(&des.scheds[0], &ets);
+ 	for (i = 4; i < 8; i++) {
+@@ -433,7 +450,7 @@ static void test_vlan_rules(void)
+ 	const struct oa_filter *filter;
+ 
+ 	mib_fill(SCHED_POLICY_STRICT);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 
+ 	CHECK(des.uni_vlan.present);
+ 	CHECK(!des.ani_vlan.present);
+@@ -537,7 +554,7 @@ static void test_queue_rules(void)
+ 	int vlans;
+ 
+ 	mib_fill(SCHED_POLICY_STRICT);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	tcrules_compile(&des, &fs);
+ 
+ 	for (i = 0; i < fs.n; i++) {
+@@ -726,7 +743,7 @@ static void test_control_frames(void)
+ 	CHECK(TC_PRIO_CONTROL + 2 < TC_PRIO_RULES);
+ 
+ 	mib_fill(SCHED_POLICY_STRICT);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	tcrules_compile(&des, &fs);
+ 	CHECK_EQ(fs.dropped, 0);
+ 	for (vlans = 0; vlans <= 2; vlans++)
+@@ -740,14 +757,14 @@ static void test_control_frames(void)
+ 	mib_clear(fx_mib);
+ 
+ 	sfu_fill();
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	tcrules_compile(&des, &fs);
+ 	CHECK_EQ(des.n_maps, 0);
+ 	CHECK_EQ(control_filters(&fs), 0);
+ 	mib_clear(fx_mib);
+ 
+ 	veip_mcast_fill(1);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	tcrules_compile(&des, &fs);
+ 	CHECK_EQ(control_filters(&fs), 3 * ARRAY_SIZE(control_wants));
+ 	mib_clear(fx_mib);
+@@ -767,13 +784,13 @@ static void test_color_marking(void)
+ 	struct desired des;
+ 
+ 	mib_fill(SCHED_POLICY_STRICT);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.colors_unsupported, 0);
+ 	tcrules_compile(&des, &color_before);
+ 
+ 	attr(mib_inst_find(fx_mib, ME_CLASS_PRIORITY_QUEUE, 0x800c), 16, 2);
+ 	attr(mib_inst_find(fx_mib, ME_CLASS_PRIORITY_QUEUE, 0x8008), 16, 4);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.colors_unsupported, 2);
+ 	CHECK_EQ(des.gems[0].hwq, 3);
+ 	tcrules_compile(&des, &color_after);
+@@ -785,7 +802,7 @@ static void test_color_marking(void)
+ 	queue = inst(ME_CLASS_PRIORITY_QUEUE, 0x8010);
+ 	mib_attr_set(queue, 6, related);
+ 	attr(queue, 16, 2);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.colors_unsupported, 0);
+ 	mib_clear(fx_mib);
+ }
+@@ -831,7 +848,7 @@ static void test_sfu(void)
+ 	const struct oa_filter *filter;
+ 
+ 	sfu_fill();
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 
+ 	CHECK_EQ(des.n_bridges, 1);
+ 	CHECK(des.bridges[0].sfu);
+@@ -977,7 +994,7 @@ static void test_iphost(void)
+ 	struct desired des;
+ 
+ 	iphost_fill(false);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 
+ 	CHECK_EQ(des.n_bridges, 1);
+ 	bridge = &des.bridges[0];
+@@ -1058,7 +1075,7 @@ static void test_iphost(void)
+ 
+ 	iphost_fill(false);
+ 	vid_filter_add(0x0202, 7);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	tcrules_devices_compile(&des, &plan);
+ 	fs = &plan.dev[0]->filters;
+ 	filter = filter_at(fs, OA_INGRESS, TC_CHAIN_STEP1, TC_PRIO_CATCH_ALL);
+@@ -1072,7 +1089,7 @@ static void test_iphost(void)
+ 	mib_clear(fx_mib);
+ 
+ 	iphost_fill(true);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	bridge = &des.bridges[0];
+ 	CHECK(bridge->bridged);
+ 	CHECK(!strcmp(bridge->iphost.device, "br-sfu2"));
+@@ -1164,7 +1181,7 @@ static void test_mcast(void)
+ 	int vlans;
+ 
+ 	mcast_fill();
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.n_bridges, 1);
+ 	bridge = &des.bridges[0];
+ 	CHECK(bridge->bridged);
+@@ -1252,7 +1269,7 @@ static void test_mcast(void)
+ 	mib_clear(fx_mib);
+ 
+ 	sfu_fill();
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	bridge = &des.bridges[0];
+ 	CHECK_EQ(bridge->mcast.igmp_version, MCAST_IGMP_V2);
+ 	CHECK_EQ(bridge->mcast.membership_interval, 26000);
+@@ -1299,7 +1316,7 @@ static void test_veip_flood(void)
+ 	unsigned int i, redirects = 0;
+ 
+ 	veip_mcast_fill(1);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	data = model_gem_find(&des, 2306);
+ 	igmp = model_gem_find(&des, 2310);
+ 	mcast = model_gem_find(&des, 4095);
+@@ -1341,7 +1358,7 @@ static void test_veip_flood(void)
+ 	mib_clear(fx_mib);
+ 
+ 	veip_mcast_fill(0);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	igmp = model_gem_find(&des, 2310);
+ 	CHECK(igmp && !igmp->flood && igmp->netdev && igmp->steered);
+ 	CHECK(maps_of(&des, 2310) > 0);
+@@ -1365,7 +1382,7 @@ static void test_offload_mark(void)
+ 	unsigned int i, j;
+ 
+ 	mib_fill(SCHED_POLICY_STRICT);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 
+ 	CHECK(des.uni_vlan.present);
+ 	CHECK(des.n_maps > 0);
+@@ -1393,7 +1410,7 @@ static void test_mapper_downstream_gem(void)
+ 	mib_fill(SCHED_POLICY_STRICT);
+ 	gem = mib_inst_find(fx_mib, ME_CLASS_GEM_CTP, 1);
+ 	attr(gem, 3, GEM_DIR_DOWNSTREAM);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.gems[0].state, GEM_STATE_LIVE);
+ 	CHECK_EQ(maps_of(&des, 2306), 0);
+ 	mib_clear(fx_mib);
+@@ -1471,7 +1488,7 @@ static void test_mapper_null_pointer(void)
+ 	attr(mapper, 10, MAPPER_UNMARKED_DSCP);
+ 	t_dscp_map_fill(dscp_map);
+ 	mib_attr_set(mapper, 11, dscp_map);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.maps_dropped, 0);
+ 	CHECK_EQ(des.n_drops, 9);
+ 	for (i = 0; i < des.n_maps; i++) {
+@@ -1495,7 +1512,7 @@ static void test_mapper_null_pointer(void)
+ 	mapper = mib_inst_find(fx_mib, ME_CLASS_MAPPER, 1);
+ 	attr(mapper, 12, 3);
+ 	attr(mapper, 2 + 3, MAPPER_POINTER_NULL);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	tcrules_compile(&des, &fs);
+ 	CHECK(t_drop_find(&fs, 0, -1, -1));
+ 	CHECK(t_drop_find(&fs, 1, 3, -1));
+@@ -1503,7 +1520,7 @@ static void test_mapper_null_pointer(void)
+ 
+ 	mib_fill(SCHED_POLICY_STRICT);
+ 	attr(mib_inst_find(fx_mib, ME_CLASS_GEM_CTP, 1), 2, 0x8002);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.gems[0].state, GEM_STATE_NO_TCONT);
+ 	CHECK_EQ(des.n_maps, 0);
+ 	CHECK_EQ(des.n_drops, 0);
+@@ -1545,7 +1562,7 @@ static unsigned int t_rule_unsupported(uint8_t f_prio, uint16_t f_vid,
+ 
+ 	vlan_row(evtocd, 15, 4096, f_prio, f_vid, f_tpid, 0, 0, 15, 0, 0, 0,
+ 		 300, t_tpid);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	tcrules_compile(&des, &fs);
+ 	mib_clear(fx_mib);
+ 	return fs.unsupported;
+@@ -1622,7 +1639,7 @@ static const struct oa_filter *t_ds_rule(struct tc_filters *fs, uint8_t ds_mode,
+ 	vlan_row(evtocd, f_outer_prio, f_outer_vid, f_inner_prio, f_inner_vid,
+ 		 0, 0, remove, t_outer_prio, t_outer_vid, EVTOCD_TPID_8100,
+ 		 t_inner_prio, t_inner_vid, EVTOCD_TPID_8100);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	tcrules_compile(&des, fs);
+ 	mib_clear(fx_mib);
+ 	return filter_at(fs, OA_INGRESS, TC_CHAIN_DS_UNI, TC_PRIO_DS_RULES);
+@@ -1913,7 +1930,7 @@ static void test_dscp_fallback(void)
+ 	mib_attr_set(evtocd, 8, dscp_map);
+ 	vlan_row(evtocd, 15, 4096, 15, 4096, 0, 0, 0, 15, 0, 0, 10, 100,
+ 		 EVTOCD_TPID_8100);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	tcrules_compile(&des, &fs);
+ 	CHECK_EQ(fs.unsupported, 0);
+ 	for (i = 0; i < fs.n; i++) {
+@@ -1956,7 +1973,7 @@ static void test_prio_groups(void)
+ 	struct desired des;
+ 
+ 	mib_fill(SCHED_POLICY_STRICT);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	t_desired_check(&des);
+ 	mib_clear(fx_mib);
+ 
+@@ -1967,27 +1984,27 @@ static void test_prio_groups(void)
+ 		 EVTOCD_TPID_8100);
+ 	vlan_row(evtocd, 15, 4096, 8, 4096, 0, 0, 1, 15, 0, 0, 10, 200,
+ 		 EVTOCD_TPID_8100);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	t_desired_check(&des);
+ 	mib_clear(fx_mib);
+ 
+ 	sfu_fill();
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	t_desired_check(&des);
+ 	mib_clear(fx_mib);
+ 
+ 	iphost_fill(false);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	t_desired_check(&des);
+ 	mib_clear(fx_mib);
+ 
+ 	mcast_fill();
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	t_desired_check(&des);
+ 	mib_clear(fx_mib);
+ 
+ 	veip_mcast_fill(1);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	t_desired_check(&des);
+ 	mib_clear(fx_mib);
+ }
+@@ -2069,7 +2086,7 @@ static void test_forward_ops(void)
+ 		mib_attr_set(vf, 1, list);
+ 		attr(vf, 2, op);
+ 		attr(vf, 3, 1);
+-		model_build(fx_mib, &fx_cfg, &des);
++		model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 		uni = port_of(&des.bridges[0], 0x0101);
+ 		gem = port_of(&des.bridges[0], 0x0102);
+ 		tcrules_devices_compile(&des, &plan);
+@@ -2143,7 +2160,7 @@ static void test_sfu_mapper(void)
+ 	sfu_mapper_fill();
+ 	attr(mib_inst_find(fx_mib, ME_CLASS_MAPPER, 7), 2 + 6,
+ 	     MAPPER_POINTER_NULL);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.n_maps, 0);
+ 	CHECK_EQ(des.n_drops, 0);
+ 	port = port_of(&des.bridges[0], 0x0102);
+@@ -2272,7 +2289,7 @@ static void test_mapper_dscp_not_live(void)
+ 		attr(mapper, 2 + pbit, 2);
+ 	attr(mapper, 10, MAPPER_UNMARKED_DSCP);
+ 	mib_attr_set(mapper, 11, dscp_map);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.n_drops, 32);
+ 	tcrules_compile(&des, &fs);
+ 	CHECK(t_drop_find(&fs, 0, -1, 40));
+@@ -2286,7 +2303,7 @@ static void test_mapper_dscp_not_live(void)
+ 	mapper = mib_inst_find(fx_mib, ME_CLASS_MAPPER, 7);
+ 	attr(mapper, 10, MAPPER_UNMARKED_DSCP);
+ 	mib_attr_set(mapper, 11, dscp_map);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	tcrules_devices_compile(&des, &plan);
+ 	root = t_device("gem3000");
+ 	CHECK(root);
+@@ -2319,7 +2336,7 @@ static void test_veip_port_filter(void)
+ 	uint8_t dir;
+ 
+ 	veip_mcast_fill(1);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	tcrules_compile(&des, &fs);
+ 	filter = filter_at(&fs, OA_EGRESS, TC_CHAIN_UNI, TC_PRIO_CATCH_ALL);
+ 	CHECK(filter && filter->goto_chain == TC_CHAIN_ANI);
+@@ -2329,7 +2346,7 @@ static void test_veip_port_filter(void)
+ 
+ 	veip_mcast_fill(1);
+ 	vid_filter_add(513, 100);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	tcrules_compile(&des, &fs);
+ 	filter = filter_at(&fs, OA_EGRESS, TC_CHAIN_UNI, TC_PRIO_CATCH_ALL);
+ 	CHECK(filter && filter->goto_chain == TC_CHAIN_VEIP);
+@@ -2397,7 +2414,7 @@ static void test_flood_limit(void)
+ 			attr(me, 2, 1);
+ 		}
+ 	}
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	for (j = 0; j < des.n_gems; j++)
+ 		floods += des.gems[j].flood;
+ 	CHECK_EQ(floods, 12);
+@@ -2423,7 +2440,7 @@ static void test_vlan_ignored(void)
+ 	unsigned int unsupported;
+ 
+ 	veip_mcast_fill(1);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	unsupported = des.bridges_unsupported;
+ 	me = inst(ME_CLASS_EVTOCD, 0x0901);
+ 	attr(me, 1, EVTOCD_ASSOC_GEM_IWTP);
+@@ -2433,7 +2450,7 @@ static void test_vlan_ignored(void)
+ 	attr(me, 1, EVTOCD_ASSOC_GEM_IWTP);
+ 	attr(me, 3, 0x8100);
+ 	attr(me, 7, 2);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK(des.ani_vlan.present);
+ 	CHECK_EQ(des.ani_vlan.me_id, 0x0901);
+ 	CHECK_EQ(des.bridges_unsupported, unsupported + 1);
+@@ -2466,7 +2483,7 @@ static const struct model_bridge_port *t_mcast_package(uint16_t vid,
+ 	omci_set_u16(row + 4, max_groups);
+ 	omci_set_u16(row + 10, 1);
+ 	mib_row_add(cfg, MCAST_SUBSCR_PACKAGES, row, sizeof(row));
+-	model_build(fx_mib, &fx_cfg, des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, des);
+ 	mib_clear(fx_mib);
+ 	return port_of(&des->bridges[0], 0x0101);
+ }
+@@ -2544,11 +2561,11 @@ static void test_admin_lock(void)
+ 	struct desired des;
+ 
+ 	mib_fill(SCHED_POLICY_STRICT);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK(!des.onu_locked && !des.veip_locked);
+ 	CHECK(!t_locked_pon(&des));
+ 	attr(inst(ME_CLASS_ONU_G, 0), ONU_G_ADMIN_STATE, 1);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK(des.onu_locked && des.veip_locked);
+ 	CHECK_EQ(des.n_gems, 1);
+ 	CHECK_EQ(des.n_maps, 0);
+@@ -2557,34 +2574,34 @@ static void test_admin_lock(void)
+ 
+ 	mib_fill(SCHED_POLICY_STRICT);
+ 	attr(mib_inst_find(fx_mib, ME_CLASS_VEIP, 0x0201), VEIP_ADMIN_STATE, 1);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK(!des.onu_locked && des.veip_locked);
+ 	CHECK(t_locked_pon(&des));
+ 	mib_clear(fx_mib);
+ 
+ 	mib_fill(SCHED_POLICY_STRICT);
+ 	attr(inst(ME_CLASS_CIRCUIT_PACK, 0x0102), CIRCUIT_PACK_ADMIN_STATE, 1);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK(!des.onu_locked && des.veip_locked);
+ 	mib_clear(fx_mib);
+ 
+ 	sfu_fill();
+ 	attr(inst(ME_CLASS_ONU_G, 0), ONU_G_ADMIN_STATE, 1);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.n_bridges, 0);
+ 	CHECK(!model_gem_find(&des, 3000)->netdev);
+ 	mib_clear(fx_mib);
+ 
+ 	sfu_fill();
+ 	attr(inst(ME_CLASS_CIRCUIT_PACK, 0x0180), CIRCUIT_PACK_ADMIN_STATE, 1);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK(des.onu_locked);
+ 	CHECK_EQ(des.n_bridges, 0);
+ 	mib_clear(fx_mib);
+ 
+ 	sfu_fill();
+ 	attr(inst(ME_CLASS_CIRCUIT_PACK, 0x0101), CIRCUIT_PACK_ADMIN_STATE, 1);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK(!des.onu_locked);
+ 	CHECK(des.bridges[0].ports[0].locked);
+ 	mib_clear(fx_mib);
+@@ -2607,7 +2624,7 @@ static void test_vlan_enhanced(void)
+ 	mib_fill(SCHED_POLICY_STRICT);
+ 	attr(mib_inst_find(fx_mib, ME_CLASS_EVTOCD, 0x0201),
+ 	     EVTOCD_ENHANCED_MODE, 1);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK(des.uni_vlan.present);
+ 	CHECK(des.uni_vlan.enhanced);
+ 	CHECK_EQ(des.uni_vlan.n_rules, 0);
+@@ -2635,12 +2652,12 @@ static void test_gem_td_downstream(void)
+ 	gem = mib_inst_find(fx_mib, ME_CLASS_GEM_CTP, 1);
+ 	attr(gem, 9, 1);
+ 	attr(gem, 8, 0);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK(des.gems[0].police_ds_set);
+ 	CHECK_EQ(des.gems[0].police_ds.cir, 100000);
+ 	attr(gem, 9, 0);
+ 	attr(gem, 8, 1);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK(!des.gems[0].police_ds_set);
+ 	mib_clear(fx_mib);
+ }
+@@ -2746,7 +2763,7 @@ static unsigned int iphost_rules(const char *vendor)
+ 	evtocd_untagged_row(mib_inst_find(fx_mib, ME_CLASS_EVTOCD, 1), 1,
+ 			    EVTOCD_TPID_8100);
+ 	olt_vendor_fill(vendor);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	rules = des.bridges[0].ports[0].vlan.n_rules;
+ 	mib_clear(fx_mib);
+ 
+@@ -2770,7 +2787,7 @@ static unsigned int uni_rules(const char *vendor)
+ 	evtocd_untagged_row(mib_inst_find(fx_mib, ME_CLASS_EVTOCD, 0x0101), 1,
+ 			    EVTOCD_TPID_8100);
+ 	olt_vendor_fill(vendor);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	rules = des.bridges[0].ports[0].vlan.n_rules;
+ 	mib_clear(fx_mib);
+ 
+@@ -2811,7 +2828,7 @@ static bool uni_vlan_present(const char *vendor, uint16_t input_tpid)
+ 	sfu_fill();
+ 	attr(mib_inst_find(fx_mib, ME_CLASS_EVTOCD, 0x0101), 3, input_tpid);
+ 	olt_vendor_fill(vendor);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	present = des.bridges[0].ports[0].vlan.present;
+ 	mib_clear(fx_mib);
+ 
+@@ -2852,7 +2869,7 @@ static uint8_t mcast_igmp_version(void)
+ 	uint8_t version;
+ 
+ 	mcast_fill();
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	version = des.bridges[0].mcast.igmp_version;
+ 	mib_clear(fx_mib);
+ 
+@@ -2890,7 +2907,7 @@ static uint16_t untagged_push_tpid(uint8_t tpid_code)
+ 	mib_fill(SCHED_POLICY_STRICT);
+ 	evtocd_untagged_row(mib_inst_find(fx_mib, ME_CLASS_EVTOCD, 0x0201), 100,
+ 			    tpid_code);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	tcrules_compile(&des, &fs);
+ 	filter = filter_find(&fs, OA_EGRESS, TC_CHAIN_UNI, 0, -1, -1);
+ 	CHECK(filter);
+@@ -2932,7 +2949,7 @@ static void uni_port_check(uint16_t pointer, const char *device)
+ {
+ 	struct desired des;
+ 
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.n_bridges, 1);
+ 	CHECK_EQ(des.bridges[0].ports[0].kind, PORT_UNI);
+ 	CHECK_EQ(des.bridges[0].ports[0].tp_pointer, pointer);
+@@ -3013,14 +3030,14 @@ static void test_handle_content(void)
+ 	uint32_t before;
+ 
+ 	sfu_fill();
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	tcrules_devices_compile(&des, &plan);
+ 	fs = t_device("lan1");
+ 	before = fs ? t_handle(filter_at(fs, OA_INGRESS, TC_CHAIN_STEP2, 1)) :
+ 		      0;
+ 	CHECK(before);
+ 	attr(mib_inst_find(fx_mib, ME_CLASS_VLAN_FILTER, 0x0101), 2, 0x0f);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	tcrules_devices_compile(&des, &plan);
+ 	fs = t_device("lan1");
+ 	CHECK(fs && t_handle(filter_at(fs, OA_INGRESS, TC_CHAIN_STEP2, 1)));
+@@ -3030,13 +3047,13 @@ static void test_handle_content(void)
+ 
+ 	sfu_mapper_fill();
+ 	attr(mib_inst_find(fx_mib, ME_CLASS_MAPPER, 7), 2, MAPPER_POINTER_NULL);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	tcrules_devices_compile(&des, &plan);
+ 	fs = t_device("gem3000");
+ 	before = fs ? t_handle(t_mapper_filter(fs, 1, 0)) : 0;
+ 	CHECK(before);
+ 	attr(mib_inst_find(fx_mib, ME_CLASS_MAPPER, 7), 2, 2);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	tcrules_devices_compile(&des, &plan);
+ 	fs = t_device("gem3000");
+ 	CHECK(fs && t_handle(t_mapper_filter(fs, 1, 0)));
+@@ -3044,13 +3061,13 @@ static void test_handle_content(void)
+ 	mib_clear(fx_mib);
+ 
+ 	mib_fill(SCHED_POLICY_STRICT);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	tcrules_compile(&des, &queue_fs);
+ 	before = t_handle(filter_find(&queue_fs, OA_EGRESS, TC_CHAIN_QUEUE, 0,
+ 				      -1, -1));
+ 	CHECK(before);
+ 	attr(mib_inst_find(fx_mib, ME_CLASS_GEM_CTP, 1), 4, 0x800d);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.gems[0].hwq, 2);
+ 	tcrules_compile(&des, &queue_fs);
+ 	CHECK(t_handle(filter_find(&queue_fs, OA_EGRESS, TC_CHAIN_QUEUE, 0, -1,
+@@ -3094,7 +3111,7 @@ static void test_police_per_gem(void)
+ 
+ 	mib_fill(SCHED_POLICY_STRICT);
+ 	attr(mib_inst_find(fx_mib, ME_CLASS_GEM_CTP, 1), 9, 1);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	tcrules_compile(&des, &fs);
+ 	CHECK_EQ(t_policers(&fs, OA_EGRESS), 1);
+ 	CHECK_EQ(t_policers(&fs, OA_INGRESS), 1);
+@@ -3122,7 +3139,7 @@ static void test_police_per_gem(void)
+ 
+ 	sfu_mapper_fill();
+ 	attr(mib_inst_find(fx_mib, ME_CLASS_GEM_CTP, 2), 5, 2);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	tcrules_devices_compile(&des, &plan);
+ 	root = t_device("gem3000");
+ 	CHECK(root);
+@@ -3164,7 +3181,7 @@ static void test_receive_only(void)
+ 	struct desired des;
+ 
+ 	sfu_fill();
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	port = port_of(&des.bridges[0], 0x0102);
+ 	CHECK(port && !port->receive_only);
+ 	CHECK(port && port->brport.learning && port->brport.bcast_flood);
+@@ -3172,7 +3189,7 @@ static void test_receive_only(void)
+ 
+ 	sfu_fill();
+ 	attr(mib_inst_find(fx_mib, ME_CLASS_GEM_CTP, 2), 3, GEM_DIR_DOWNSTREAM);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	port = port_of(&des.bridges[0], 0x0102);
+ 	CHECK(port && port->receive_only);
+ 	CHECK(port && t_brport_receive_only(&port->brport));
+@@ -3183,7 +3200,7 @@ static void test_receive_only(void)
+ 	sfu_fill();
+ 	attr(mib_inst_find(fx_mib, ME_CLASS_GEM_IWTP, 2), 2,
+ 	     IWTP_OPTION_BROADCAST);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	port = port_of(&des.bridges[0], 0x0102);
+ 	CHECK(port && port->receive_only);
+ 	CHECK(port && t_brport_receive_only(&port->brport));
+@@ -3265,7 +3282,7 @@ static void test_mac_filters(void)
+ 	attr(me, 10, 1);
+ 	attr(me, 3, 2);
+ 	t_mac_row(0x0102, 1, 0, 0x01);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	port = port_of(&des.bridges[0], 0x0101);
+ 	CHECK(port && port->mac.preassign == (1 << 1 | 1 << 9));
+ 	port = port_of(&des.bridges[0], 0x0102);
+@@ -3313,7 +3330,7 @@ static void test_mac_filters(void)
+ 
+ 	for (i = 2; i <= MODEL_MAC_ENTRIES_MAX + 1; i++)
+ 		t_mac_row(0x0102, i, PORT_FILTER_ROW_FILTER, i);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.filters_unsupported, 1);
+ 	mib_clear(fx_mib);
+ 
+@@ -3321,7 +3338,7 @@ static void test_mac_filters(void)
+ 	t_mac_row(2306, 1, PORT_FILTER_ROW_FILTER | PORT_FILTER_ROW_SOURCE,
+ 		  0x07);
+ 	attr(inst(ME_CLASS_PORT_FILTER_PREASSIGN, 513), 3, 1);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK(model_gem_find(&des, 2306)->no_offload);
+ 	tcrules_compile(&des, &fs);
+ 	filter = filter_find(&fs, OA_EGRESS, TC_CHAIN_QUEUE, 0, -1, -1);
+@@ -3415,7 +3432,7 @@ static void test_rate_limit(void)
+ 	sfu_fill();
+ 	t_rate_limiter(1, 1, RATE_LIMITER_TP_BRIDGE, 2, 2, 0);
+ 	t_rate_limiter(2, 99, RATE_LIMITER_TP_BRIDGE, 0, 2, 0);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK(des.bridges[0].rate.broadcast_set);
+ 	CHECK(!des.bridges[0].rate.multicast_set);
+ 	CHECK_EQ(des.rates_unsupported, 2);
+@@ -3442,7 +3459,7 @@ static void test_rate_limit(void)
+ 
+ 	sfu_mapper_fill();
+ 	t_rate_limiter(1, 7, RATE_LIMITER_TP_MAPPER, 0, 0, 2);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK(des.bridges[0].rate.multicast_set);
+ 	CHECK_EQ(des.rates_unsupported, 0);
+ 	tcrules_devices_compile(&des, &plan);
+@@ -3459,7 +3476,7 @@ static void test_rate_limit(void)
+ 	veip_mcast_fill(1);
+ 	attr(inst(ME_CLASS_TRAFFIC_DESCRIPTOR, 9), 1, 1000);
+ 	t_rate_limiter(1, 512, RATE_LIMITER_TP_BRIDGE, 0, 9, 9);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	tcrules_compile(&des, &fs);
+ 	filter = filter_at(&fs, OA_EGRESS, TC_CHAIN_QUEUE, TC_PRIO_CATCH_ALL);
+ 	CHECK(filter && filter->goto_chain == TC_CHAIN_RATE);
+@@ -3474,7 +3491,7 @@ static void test_rate_limit(void)
+ 	t_prio_groups_check(&fs);
+ 
+ 	t_veip_second();
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.rates_unsupported, 2);
+ 	tcrules_compile(&des, &fs);
+ 	CHECK(!filter_at(&fs, OA_EGRESS, TC_CHAIN_RATE, 1));
+@@ -3502,7 +3519,7 @@ static void test_uni_mapper(void)
+ 	struct desired des;
+ 
+ 	uni_mapper_fill();
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.n_bridges, 1);
+ 	CHECK_EQ(des.n_maps, 0);
+ 	CHECK_EQ(des.bridges_unsupported, 0);
+@@ -3551,7 +3568,7 @@ static void test_uni_mapper(void)
+ 	uni_mapper_fill();
+ 	attr(mib_inst_find(fx_mib, ME_CLASS_MAPPER, 7), MAPPER_TP_TYPE,
+ 	     MAPPER_TP_BRIDGING);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.n_bridges, 0);
+ 	CHECK_EQ(des.n_maps, 0);
+ 	CHECK(des.bridges_unsupported >= 1);
+@@ -3576,14 +3593,14 @@ static void test_veip_bridges(void)
+ 
+ 	veip_mcast_fill(1);
+ 	vid_filter_add(513, 100);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.bridges_unsupported, 0);
+ 	tcrules_compile(&des, &fs);
+ 	CHECK(filter_at(&fs, OA_EGRESS, TC_CHAIN_VEIP, TC_PRIO_CATCH_ALL));
+ 
+ 	t_veip_second();
+ 	t_mac_row(513, 1, PORT_FILTER_ROW_FILTER, 0x07);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.bridges_unsupported, 1);
+ 	CHECK_EQ(des.filters_unsupported, 1);
+ 	for (i = 0; i < des.n_maps; i++) {
+@@ -3601,7 +3618,7 @@ static void test_veip_bridges(void)
+ 			 TC_PRIO_CATCH_ALL));
+ 
+ 	vid_filter_add(601, 200);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.bridges_unsupported, 2);
+ 	for (i = 0; i < des.n_maps; i++) {
+ 		if (des.maps[i].gem_id != 2320)
+@@ -3695,7 +3712,7 @@ static void test_veip_one_port(void)
+ 	unsigned int pbit;
+ 
+ 	veip_mcast_fill(1);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	for (pbit = 0; pbit < MODEL_PBITS; pbit++)
+ 		CHECK_EQ(des.veip_mapper.gem_of_pbit[pbit], 2306);
+ 	CHECK_EQ(des.n_mapdevs, 0);
+@@ -3750,7 +3767,7 @@ static void test_untagged_priority(void)
+ 	for (pbit = 4; pbit < MODEL_PBITS; pbit++)
+ 		attr(me, 2 + pbit, 2);
+ 	attr(me, 12, 5);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	for (pbit = 0; pbit < MODEL_PBITS; pbit++)
+ 		CHECK_EQ(des.veip_mapper.gem_of_pbit[pbit],
+ 			 pbit < 4 ? 2306 : 2307);
+@@ -3772,7 +3789,7 @@ static void test_untagged_priority(void)
+ 	CHECK(filter_at(&fs, OA_EGRESS, TC_CHAIN_CONTROL, TC_PRIO_CONTROL + 1));
+ 
+ 	attr(ctp, 4, 0x800e);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	gem = model_gem_find(&des, 2307);
+ 	CHECK(gem && gem->hwq == 1);
+ 	tcrules_compile(&des, &fs);
+@@ -3784,7 +3801,7 @@ static void test_untagged_priority(void)
+ 	attr(me, 10, MAPPER_UNMARKED_DSCP);
+ 	t_dscp_map_fill(dscp_map);
+ 	mib_attr_set(me, 11, dscp_map);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	tcrules_compile(&des, &fs);
+ 	filter = t_dscp_filter(&fs, 40);
+ 	CHECK(filter);
+@@ -3821,7 +3838,7 @@ static void test_veip_steer_gem(void)
+ 
+ 	veip_mcast_fill(1);
+ 	vid_filter_add(2310, 200);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	gem = model_gem_find(&des, 2310);
+ 	CHECK(gem && gem->steered && gem->netdev && !gem->flood);
+ 	CHECK(gem && !strcmp(gem->ifname, "gem2310"));
+@@ -3866,7 +3883,7 @@ static void test_veip_mapdev(void)
+ 
+ 	veip_mcast_fill(1);
+ 	veip_mapper_port_add();
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	CHECK_EQ(des.bridges_unsupported, 0);
+ 	CHECK_EQ(des.n_mapdevs, 1);
+ 	mapdev = &des.mapdevs[0];
+@@ -3914,7 +3931,7 @@ static void test_copy_tpid(void)
+ 	evtocd = t_veip_evtocd(EVTOCD_DS_INVERSE);
+ 	vlan_row(evtocd, 15, 4096, 8, 100, EVTOCD_TPID_FILTER_ANY, 0, 1, 15, 0,
+ 		 0, 3, 200, EVTOCD_TPID_COPY_INNER);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	tcrules_compile(&des, &fs);
+ 	CHECK_EQ(fs.unsupported, 0);
+ 	for (i = 0; i < fs.n; i++) {
+@@ -3960,7 +3977,7 @@ static void test_two_copied_pbits(void)
+ 			 remove, EVTOCD_PRIO_COPY_OUTER, 300,
+ 			 EVTOCD_TPID_8100, EVTOCD_PRIO_COPY_INNER, 400,
+ 			 EVTOCD_TPID_8100);
+-		model_build(fx_mib, &fx_cfg, &des);
++		model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 		tcrules_compile(&des, &fs);
+ 		CHECK_EQ(fs.unsupported, 0);
+ 		for (i = 0, n = 0; i < fs.n; i++) {
+@@ -4009,7 +4026,7 @@ static void t_replace_both_check(uint8_t ds_mode, uint8_t t_outer_prio,
+ 	vlan_row(evtocd, 8, 10, 8, 20, EVTOCD_TPID_FILTER_ANY, 0, 2,
+ 		 t_outer_prio, 200, EVTOCD_TPID_8100, t_inner_prio, 100,
+ 		 EVTOCD_TPID_8100);
+-	model_build(fx_mib, &fx_cfg, &des);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	tcrules_compile(&des, &fs);
+ 	CHECK_EQ(fs.unsupported, 0);
+ 	for (i = 0; i < fs.n; i++) {
+@@ -4064,6 +4081,7 @@ int main(void)
+ 	test_row_decode();
+ 	test_sched_strict();
+ 	test_key_ring();
++	test_key_ring_g984();
+ 	test_tcont_beyond();
+ 	test_sched_wrr();
+ 	test_sched_tcont_policy();
+-- 
+2.34.1
+

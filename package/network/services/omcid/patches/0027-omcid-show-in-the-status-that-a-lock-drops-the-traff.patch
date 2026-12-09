@@ -1,0 +1,238 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 07:35:26 +0100
+Subject: [PATCH] omcid: show in the status that a lock drops the traffic
+
+After a lock and then a MIB reset without a write, the drop filters and the
+offload block stand until the OLT provisioned the ONU, while `closed` is
+false. The new field `traffic_dropped` of the apply table is true only while
+every drop filter is in place: those of pon0, and for a lock of the ONU
+those of the GEM and gem-mapper network devices too.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/README.md           |  6 ++++++
+ omcid/apply/apply.c       |  9 +++++++-
+ omcid/apply/apply.h       |  2 ++
+ omcid/main.c              |  1 +
+ omcid/status.c            |  1 +
+ omcid/test/test_apply.c   | 21 ++++++++++++++++++
+ omcid/test/test_runtime.c | 45 +++++++++++++++++++++++++++++++++++++++
+ 7 files changed, 84 insertions(+), 1 deletion(-)
+
+diff --git a/omcid/README.md b/omcid/README.md
+index 9fc1cc5..dee65ba 100644
+--- a/omcid/README.md
++++ b/omcid/README.md
+@@ -1090,6 +1090,12 @@ two ports of one bridge go on until the run at the end of the change removes the
+ bridge. A run installs the drops of a lock first, and applies nothing else while the
+ kernel refuses one of them.
+ 
++`traffic_dropped` in the same table is true only while every drop filter is in place:
++for a closed subscriber side and a lock of the VEIP those of `pon0`, for a lock of
++the ONU those of the GEM devices too. It turns false when a run starts to remove
++them. It can be true without a lock in the MIB: the drops of an earlier lock stand
++until the OLT provisioned the ONU after a MIB reset.
++
+ omcid keeps no MIB over a restart, so at its start it does not know whether the
+ OLT locks the service. It closes the subscriber side: `pon0` drops all frames in
+ both directions, and the offload block is set. The first write of the OLT, a MIB
+diff --git a/omcid/apply/apply.c b/omcid/apply/apply.c
+index 38a2a73..0fb390c 100644
+--- a/omcid/apply/apply.c
++++ b/omcid/apply/apply.c
+@@ -2277,10 +2277,15 @@ void apply_desired_build(struct omcid *onu)
+ 
+ static int lock_commit(struct omcid *onu)
+ {
++	struct apply *apply = &onu->apply;
+ 	int errors = pon_filters_commit(onu);
++	unsigned int unseen = 0;
+ 
+-	if (onu->apply.desired.onu_locked)
++	if (apply->desired.onu_locked) {
+ 		errors += gem_devices_drop(onu);
++		unseen = apply->observed.links.dropped;
++	}
++	apply->traffic_dropped = !errors && !unseen;
+ 	offload_block_commit(onu);
+ 	return errors;
+ }
+@@ -2380,6 +2385,8 @@ int apply_run(struct omcid *onu)
+ 		errors += gem_netdevs_create(onu);
+ 		errors += maps_create(onu);
+ 	} else {
++		if (!drops)
++			apply->traffic_dropped = false;
+ 		errors += commit_links(onu);
+ 		errors += maps_create(onu);
+ 		errors += commit_tc(onu);
+diff --git a/omcid/apply/apply.h b/omcid/apply/apply.h
+index 9c2b0cd..17c92e5 100644
+--- a/omcid/apply/apply.h
++++ b/omcid/apply/apply.h
+@@ -187,6 +187,7 @@ struct apply_limits {
+  * @offload_block_failed: the last request of the offload block was refused
+  * @closed: no provisioning of the OLT ended since the start
+  * @close_failed: the drop filters of @closed are not in place
++ * @traffic_dropped: every drop filter of a lock or of @closed is in place
+  * @last_error: the text of the last failure
+  */
+ struct apply {
+@@ -231,6 +232,7 @@ struct apply {
+ 	bool offload_block_failed;
+ 	bool closed;
+ 	bool close_failed;
++	bool traffic_dropped;
+ 	char last_error[APPLY_ERR_MAX];
+ };
+ 
+diff --git a/omcid/main.c b/omcid/main.c
+index 2e6dc24..b8e745d 100644
+--- a/omcid/main.c
++++ b/omcid/main.c
+@@ -576,6 +576,7 @@ static void pon_device(struct omcid_pon *pon, bool present)
+ 			omcc_close(&onu->omcc);
+ 		onu->omcc_open = false;
+ 		onu->apply.offload_blocked = false;
++		onu->apply.traffic_dropped = false;
+ 		onu->session_kept = false;
+ 		onu->session_waits = false;
+ 		omcc_state_update(onu);
+diff --git a/omcid/status.c b/omcid/status.c
+index 34eb3ad..61219d1 100644
+--- a/omcid/status.c
++++ b/omcid/status.c
+@@ -158,6 +158,7 @@ static void stats_add(struct omcid *onu)
+ 		ob_msg_string(msg, "closed_reason",
+ 			      onu->session_waits ? "session-retry" :
+ 			      "provisioning");
++	ob_msg_u8(msg, "traffic_dropped", onu->apply.traffic_dropped);
+ 	ob_msg_u64(msg, "commits", onu->apply.stats.commits);
+ 	ob_msg_u64(msg, "creates", onu->apply.stats.creates);
+ 	ob_msg_u64(msg, "deletes", onu->apply.stats.deletes);
+diff --git a/omcid/test/test_apply.c b/omcid/test/test_apply.c
+index 9602448..43e3bb5 100644
+--- a/omcid/test/test_apply.c
++++ b/omcid/test/test_apply.c
+@@ -1294,9 +1294,27 @@ static void test_lock_onu_after_veip(void)
+ 	fake_timer_fire(onu.apply.run);
+ 	CHECK(t_device_drops("pon0"));
+ 	CHECK(!t_device_drops("gem3000"));
++	CHECK(onu.apply.traffic_dropped);
+ 	t_lock_set(ME_CLASS_ONU_G, 0, ONU_G_ADMIN_STATE);
++	fake.fail_next[FAKE_OP_FILTER_REPLACE] = -EINVAL;
+ 	fake_timer_fire(onu.apply.run);
++	CHECK(!onu.apply.traffic_dropped);
++	fake_timer_fire(onu.apply.retry);
+ 	CHECK(t_device_drops("gem3000"));
++	CHECK(onu.apply.traffic_dropped);
++	mib_clear(fx_mib);
++}
++
++static void test_lock_onu_unseen(void)
++{
++	setup();
++	links_add("gem", OA_LINKS_MAX);
++	mib_init(fx_mib);
++	t_lock_set(ME_CLASS_ONU_G, 0, ONU_G_ADMIN_STATE);
++	fake_timer_fire(onu.apply.run);
++	CHECK_EQ(onu.apply.observed.links.dropped, 1);
++	CHECK(t_device_drops("pon0"));
++	CHECK(!onu.apply.traffic_dropped);
+ 	mib_clear(fx_mib);
+ }
+ 
+@@ -1311,9 +1329,11 @@ static void test_lock_onu_refused(void)
+ 	fake_timer_fire(onu.apply.run);
+ 	CHECK(t_device_drops("pon0"));
+ 	CHECK(!t_device_drops("gem3000"));
++	CHECK(!onu.apply.traffic_dropped);
+ 	CHECK(fake_timer_armed(onu.apply.retry));
+ 	fake_timer_fire(onu.apply.retry);
+ 	CHECK(t_device_drops("gem3000"));
++	CHECK(onu.apply.traffic_dropped);
+ 	mib_clear(fx_mib);
+ }
+ 
+@@ -1904,6 +1924,7 @@ int main(void)
+ 	test_iphost_bridge();
+ 	test_lock_onu_devices();
+ 	test_lock_onu_after_veip();
++	test_lock_onu_unseen();
+ 	test_lock_onu_refused();
+ 	test_lock_onu_others();
+ 	test_mac_filters();
+diff --git a/omcid/test/test_runtime.c b/omcid/test/test_runtime.c
+index b4d28c3..302f566 100644
+--- a/omcid/test/test_runtime.c
++++ b/omcid/test/test_runtime.c
+@@ -41,6 +41,7 @@ static struct omcid *onu = &omcid;
+ static void t_dev_gone(void);
+ static void t_dev_new(uint32_t dev_id, const char *name);
+ static void t_ploam(uint32_t ploam);
++static void t_status_value(const char *name, uint64_t value);
+ 
+ /**
+  * t_config - the configuration every daemon of this test starts with
+@@ -1702,6 +1703,49 @@ static void test_lock_device_returns(void)
+ 	t_stop();
+ }
+ 
++static void test_status_traffic_dropped(void)
++{
++	t_lab_dev(PON_PLOAM_STATE_O5);
++	t_lab_start();
++	t_status_value("traffic_dropped", 1);
++	t_lab_provision(NULL);
++	t_status_value("traffic_dropped", 0);
++
++	fake.fail_next[FAKE_OP_FILTER_REPLACE] = -EINVAL;
++	t_lab_replay(service_locks, 1);
++	t_status_value("traffic_dropped", 0);
++	fake_timer_fire(onu->apply.retry);
++	t_status_value("traffic_dropped", 1);
++
++	t_olt_send(T_TCI + 1, OMCI_MT_MIB_RESET, T_CLASS_ONU_DATA, 0);
++	fake_timer_fire(onu->apply.run);
++	CHECK(!onu->apply.desired.veip_locked);
++	CHECK(!fake_timer_armed(onu->apply.cap_timer));
++	CHECK_EQ(t_lock_drops(), 2);
++	t_status_value("closed", 0);
++	t_status_value("traffic_dropped", 1);
++
++	t_lab_replay(lab_requests, ARRAY_SIZE(lab_requests));
++	t_status_value("traffic_dropped", 1);
++	fake.fail_next[FAKE_OP_FILTER_DEL] = -EINVAL;
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK_EQ(t_lock_drops(), 1);
++	t_status_value("traffic_dropped", 0);
++	fake_timer_fire(onu->apply.retry);
++	CHECK_EQ(t_lock_drops(), 0);
++	t_status_value("traffic_dropped", 0);
++	t_open_check();
++
++	t_lab_replay(service_locks, 1);
++	t_status_value("traffic_dropped", 1);
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK(!onu->apply.provisioning);
++	t_status_value("traffic_dropped", 1);
++	t_dev_gone();
++	t_status_value("traffic_dropped", 0);
++	t_stop();
++}
++
+ static void test_change_lock_absent(void)
+ {
+ 	t_lab_open();
+@@ -3257,6 +3301,7 @@ int main(void)
+ 	test_change_lock_absent();
+ 	test_lock_before_service();
+ 	test_lock_device_returns();
++	test_status_traffic_dropped();
+ 	test_lock_drop_refused();
+ 	test_open_filter_refused();
+ 	test_closed_no_interface();
+-- 
+2.34.1
+

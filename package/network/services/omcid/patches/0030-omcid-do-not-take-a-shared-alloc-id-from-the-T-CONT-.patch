@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 07:53:55 +0100
+Subject: [PATCH 2/3] omcid: do not take a shared alloc-id from the T-CONT that
+ keeps it
+
+When the OLT writes one alloc-id into two T-CONTs, tcont_release() found
+the second T-CONT in the desired state and deleted the first one with its
+GEM ports, although the OLT still gives the first one the alloc-id.
+commit_creates() then bound the first one again, the kernel refused the
+second one with -EEXIST, and the retry repeated this every 5 s at the
+latest. The service of the first T-CONT was gone for a moment each time.
+
+Release an alloc-id only when its holder no longer wants it. ITU-T G.988
+clause 9.2.2 leaves two T-CONTs with one alloc-id undefined; the T-CONT
+that has the alloc-id now keeps it and the other one stays unset.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/apply/apply.c     |  6 +++++-
+ omcid/test/test_apply.c | 32 ++++++++++++++++++++++++++++++++
+ 2 files changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/omcid/apply/apply.c b/omcid/apply/apply.c
+index 37b0639..7c78938 100644
+--- a/omcid/apply/apply.c
++++ b/omcid/apply/apply.c
+@@ -1170,7 +1170,8 @@ static int gem_remove(struct omcid *onu, uint32_t gem_id)
+  * the alloc-id of @have to another T-CONT, for example in a swap of two
+  * alloc-ids, @have is deleted with its GEM ports, so that commit_creates()
+  * binds the alloc-id to its new T-CONT and creates @have again with its
+- * own alloc-id. The rule of commit_deletes() on what this process may
++ * own alloc-id. While the OLT still gives @have the same alloc-id, @have
++ * keeps it. The rule of commit_deletes() on what this process may
+  * delete applies.
+  *
+  * Return: the number of failed operations.
+@@ -1188,6 +1189,9 @@ static int tcont_release(struct omcid *onu, const struct model_tcont *have)
+ 		return 0;
+ 	if (!apply->armed && !apply->tcont_mine[have->index])
+ 		return 0;
++	want = tcont_find(desired->tconts, desired->n_tconts, have->index);
++	if (want && want->alloc_id == have->alloc_id)
++		return 0;
+ 	for (i = 0; i < desired->n_tconts; i++) {
+ 		want = &desired->tconts[i];
+ 		if (want->alloc_id == have->alloc_id &&
+diff --git a/omcid/test/test_apply.c b/omcid/test/test_apply.c
+index fc3444e..6af8fdb 100644
+--- a/omcid/test/test_apply.c
++++ b/omcid/test/test_apply.c
+@@ -1742,6 +1742,37 @@ static void test_alloc_swap_settle(void)
+ 	mib_clear(fx_mib);
+ }
+ 
++/**
++ * test_alloc_shared - two T-CONTs name one alloc-id
++ *
++ * The kernel binds an alloc-id to one T-CONT. The T-CONT that holds it and
++ * still wants it keeps it with its GEM ports; the other one stays unset.
++ */
++static void test_alloc_shared(void)
++{
++	uint64_t deletes;
++	unsigned int run;
++
++	setup();
++	sfu_fill();
++	CHECK_EQ(apply_run(&onu), 0);
++	CHECK_EQ(fake.tcont_alloc[1], 1024);
++
++	attr(inst(ME_CLASS_TCONT, 0x8002), 1, 1024);
++	deletes = onu.apply.stats.deletes;
++	for (run = 0; run < 3; run++)
++		CHECK(apply_run(&onu) > 0);
++	CHECK_EQ(onu.apply.stats.deletes, deletes);
++	CHECK_EQ(fake.tcont_alloc[1], 1024);
++	CHECK_EQ(fake.n_gems, 1);
++
++	attr(mib_inst_find(fx_mib, ME_CLASS_TCONT, 0x8001), 1, 1026);
++	CHECK_EQ(apply_run(&onu), 0);
++	CHECK_EQ(fake.tcont_alloc[1], 1026);
++	CHECK_EQ(fake.tcont_alloc[2], 1024);
++	mib_clear(fx_mib);
++}
++
+ /**
+  * main - run the cases
+  *
+@@ -1779,6 +1810,7 @@ int main(void)
+ 	test_filter_cookie();
+ 	test_alloc_swap();
+ 	test_alloc_swap_settle();
++	test_alloc_shared();
+ 	test_iphost_probes();
+ 	test_iphost_settle();
+ 	test_iphost_bridge();

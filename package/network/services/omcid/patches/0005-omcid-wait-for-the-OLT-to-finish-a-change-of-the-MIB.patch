@@ -1,0 +1,610 @@
+From 81b43710a4f6b77be6eaaefb1a9895f4d7a42e9c Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 13:36:21 +0100
+Subject: [PATCH] omcid: wait for the OLT to finish a change of the MIB
+
+A change of the MIB scheduled a run 50 ms after the first request. An OLT
+that deletes a service and creates it again, without a MIB reset, takes
+longer than that. The run in between deleted the GEM port, its mapper rules
+and its network device, and the next run created them again. The data path
+stopped and the counters of the GEM port restarted from 0. The same run also
+logged a bridge configuration as not supported that the OLT had not
+finished.
+
+Hold the runs from the first change until the OLT sent nothing for 1 s, as
+after a MIB reset, and for 10 s at most. A deleted object still goes, at the
+end of the wait. The periodic audit is skipped during the wait, as during a
+settle, because a run could not repair what it finds. The settle after a MIB
+reset works as before.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/README.md           |  10 +++
+ omcid/apply/apply.c       |  83 ++++++++++++---------
+ omcid/apply/apply.h       |  16 ++--
+ omcid/main.c              |   5 +-
+ omcid/test/test_apply.c   | 149 +++++++++++++++++++++++++++++++++-----
+ omcid/test/test_runtime.c |  26 +++++++
+ 6 files changed, 225 insertions(+), 64 deletions(-)
+
+diff --git a/omcid/README.md b/omcid/README.md
+index 13db9b4..803d6ab 100644
+--- a/omcid/README.md
++++ b/omcid/README.md
+@@ -844,6 +844,16 @@ latest 30 s (`APPLY_SETTLE_MAX_MS`) after the reset. The run at the end
+ deletes what the OLT did not provision again and commits the rest once.
+ An object the OLT sends again unchanged is never taken down.
+ 
++An OLT also changes services without a MIB reset. The managed entities of
++one change arrive as many requests, and an OLT can delete a managed entity
++and create it again. The reconciler then waits: it runs 1 s after the last
++PDU of the OLT, counted from the first change, and at the latest 10 s
++(`APPLY_CHANGE_MAX_MS`) after the first change. No run acts on the MIB in
++between, so an object the OLT deletes and creates again unchanged stays in
++the kernel with its counters. An object the OLT only deletes goes at the
++end of the wait. The `held` counter of `status` counts the runs that did
++not take place.
++
+ The filters omcid installs carry the tc cookie `omcid` on their gact
+ action. omcid deletes only flower filters with that cookie. The filters
+ of other users of a port stay, also after a MIB reset.
+diff --git a/omcid/apply/apply.c b/omcid/apply/apply.c
+index 21d716f..44c1952 100644
+--- a/omcid/apply/apply.c
++++ b/omcid/apply/apply.c
+@@ -2072,10 +2072,16 @@ static void retry_cb(void *priv)
+ 	apply_run(onu);
+ }
+ 
++static bool change_waits(const struct apply *apply)
++{
++	return apply->provisioning && !apply->settling;
++}
++
+ /**
+  * audit_cb - the periodic audit
+  * @priv: the daemon
+  *
++ * Skipped while the reconciler settles or the runs wait for the OLT.
+  * Schedules a run only for a mismatch that a run can repair.
+  *
+  * Context: the event loop.
+@@ -2085,8 +2091,8 @@ static void audit_cb(void *priv)
+ 	struct omcid *onu = priv;
+ 	struct apply *apply = &onu->apply;
+ 
+-	if (onu->operational && !apply->settling && apply_audit(onu) > 0 &&
+-	    apply->last_repairable)
++	if (onu->operational && !apply->settling && !change_waits(apply) &&
++	    apply_audit(onu) > 0 && apply->last_repairable)
+ 		apply_schedule(onu);
+ 	ob_timer_set(apply->audit, APPLY_AUDIT_MS);
+ }
+@@ -2095,7 +2101,8 @@ static void audit_cb(void *priv)
+  * apply_run - reconcile once
+  * @onu: the daemon
+  *
+- * Held while the ONU is not operational. Deletes go first in dependency order,
++ * Held while the ONU is not operational, and while the OLT changes the MIB
++ * without a MIB reset (apply_activity()). Deletes go first in dependency order,
+  * then creates. While the OLT provisions again after a MIB reset, only the
+  * T-CONTs, the GEM ports, the GEM and gem-mapper network devices and the
+  * mapper rules that are missing are created; the deletes, the traffic
+@@ -2113,7 +2120,7 @@ int apply_run(struct omcid *onu)
+ 	int errors;
+ 
+ 	apply->pending = false;
+-	if (!onu->operational) {
++	if (!onu->operational || change_waits(apply)) {
+ 		apply->stats.held++;
+ 		return 0;
+ 	}
+@@ -2197,43 +2204,44 @@ void apply_schedule(struct omcid *onu)
+ }
+ 
+ /**
+- * settle_end - end the settle after a MIB reset and reconcile in full
++ * quiet_end - end the wait for the OLT and reconcile in full
+  * @onu: the daemon
+  * @why: the reason, for the log
+  */
+-static void settle_end(struct omcid *onu, const char *why)
++static void quiet_end(struct omcid *onu, const char *why)
+ {
+ 	struct apply *apply = &onu->apply;
+ 
+-	if (!apply->settling)
+-		return;
++	if (apply->settling)
++		LOG_N("apply: settled after the MIB reset, %s", why);
+ 	apply->settling = false;
+-	ob_timer_cancel(apply->settle_quiet);
+-	ob_timer_cancel(apply->settle_cap);
+-	LOG_N("apply: settled after the MIB reset, %s", why);
++	apply->provisioning = false;
++	ob_timer_cancel(apply->quiet_timer);
++	ob_timer_cancel(apply->cap_timer);
+ 	apply_run(onu);
+ }
+ 
+ /**
+- * settle_quiet_cb - the OLT sent nothing for APPLY_SETTLE_QUIET_MS
++ * quiet_cb - the OLT sent nothing for APPLY_SETTLE_QUIET_MS
+  * @priv: the daemon
+  *
+  * Context: the event loop.
+  */
+-static void settle_quiet_cb(void *priv)
++static void quiet_cb(void *priv)
+ {
+-	settle_end(priv, "the OLT went quiet");
++	quiet_end(priv, "the OLT went quiet");
+ }
+ 
+ /**
+- * settle_cap_cb - the settle reached APPLY_SETTLE_MAX_MS
++ * cap_cb - the wait for the OLT reached APPLY_SETTLE_MAX_MS after a MIB
++ * reset, or APPLY_CHANGE_MAX_MS after another change
+  * @priv: the daemon
+  *
+  * Context: the event loop.
+  */
+-static void settle_cap_cb(void *priv)
++static void cap_cb(void *priv)
+ {
+-	settle_end(priv, "at the time limit");
++	quiet_end(priv, "at the time limit");
+ }
+ 
+ /**
+@@ -2253,32 +2261,37 @@ void apply_arm(struct omcid *onu)
+ 
+ 	apply->armed = true;
+ 	apply->settling = true;
+-	apply->settle_started = false;
++	apply->provisioning = false;
+ 	apply->stats.settles++;
+-	ob_timer_cancel(apply->settle_quiet);
+-	ob_timer_set(apply->settle_cap, APPLY_SETTLE_MAX_MS);
++	ob_timer_cancel(apply->quiet_timer);
++	ob_timer_set(apply->cap_timer, APPLY_SETTLE_MAX_MS);
+ 	LOG_N("apply: settling after the MIB reset");
+ 	apply_schedule(onu);
+ }
+ 
+ /**
+- * apply_activity - note a PDU of the OLT while the reconciler settles
++ * apply_activity - note a PDU of the OLT
+  * @onu: the daemon
+  * @mib_changed: the PDU changed the MIB
+  *
+- * The first change after the MIB reset starts the OLT's provisioning; from
+- * then on every PDU puts the end of the settle APPLY_SETTLE_QUIET_MS away.
++ * A change starts the OLT's provisioning; from then on every PDU puts its
++ * end APPLY_SETTLE_QUIET_MS away. During the settle after a MIB reset a
++ * change schedules a run, which only creates. Without a settle the runs
++ * wait for the end, APPLY_CHANGE_MAX_MS after the first change at the
++ * latest, so that an object the OLT deletes and creates again stays.
+  */
+ void apply_activity(struct omcid *onu, bool mib_changed)
+ {
+ 	struct apply *apply = &onu->apply;
+ 
+-	if (!apply->settling)
++	if (!mib_changed && !apply->provisioning)
+ 		return;
+-	if (mib_changed)
+-		apply->settle_started = true;
+-	if (apply->settle_started)
+-		ob_timer_set(apply->settle_quiet, APPLY_SETTLE_QUIET_MS);
++	if (!apply->provisioning && !apply->settling)
++		ob_timer_set(apply->cap_timer, APPLY_CHANGE_MAX_MS);
++	apply->provisioning = true;
++	ob_timer_set(apply->quiet_timer, APPLY_SETTLE_QUIET_MS);
++	if (mib_changed && apply->settling)
++		apply_schedule(onu);
+ }
+ 
+ /**
+@@ -2295,10 +2308,10 @@ int apply_init(struct omcid *onu)
+ 	apply->run = ob_timer_new(run_cb, onu);
+ 	apply->retry = ob_timer_new(retry_cb, onu);
+ 	apply->audit = ob_timer_new(audit_cb, onu);
+-	apply->settle_quiet = ob_timer_new(settle_quiet_cb, onu);
+-	apply->settle_cap = ob_timer_new(settle_cap_cb, onu);
++	apply->quiet_timer = ob_timer_new(quiet_cb, onu);
++	apply->cap_timer = ob_timer_new(cap_cb, onu);
+ 	if (!apply->run || !apply->retry || !apply->audit ||
+-	    !apply->settle_quiet || !apply->settle_cap)
++	    !apply->quiet_timer || !apply->cap_timer)
+ 		return -ENOMEM;
+ 	ob_timer_set(apply->audit, APPLY_AUDIT_MS);
+ 	return 0;
+@@ -2315,13 +2328,13 @@ void apply_done(struct omcid *onu)
+ 	ob_timer_free(apply->run);
+ 	ob_timer_free(apply->retry);
+ 	ob_timer_free(apply->audit);
+-	ob_timer_free(apply->settle_quiet);
+-	ob_timer_free(apply->settle_cap);
++	ob_timer_free(apply->quiet_timer);
++	ob_timer_free(apply->cap_timer);
+ 	apply->run = NULL;
+ 	apply->retry = NULL;
+ 	apply->audit = NULL;
+-	apply->settle_quiet = NULL;
+-	apply->settle_cap = NULL;
++	apply->quiet_timer = NULL;
++	apply->cap_timer = NULL;
+ 	tcrules_plan_free(&apply->plan);
+ 	free(apply->filter_mine);
+ 	apply->filter_mine = NULL;
+diff --git a/omcid/apply/apply.h b/omcid/apply/apply.h
+index 28ea696..d75a85d 100644
+--- a/omcid/apply/apply.h
++++ b/omcid/apply/apply.h
+@@ -30,6 +30,7 @@
+ #define APPLY_AUDIT_MS		30000
+ #define APPLY_SETTLE_QUIET_MS	1000
+ #define APPLY_SETTLE_MAX_MS	30000
++#define APPLY_CHANGE_MAX_MS	10000
+ #define APPLY_ERR_MAX		160
+ #define APPLY_LINKS_MINE_MAX	(MODEL_GEM_MAX + MODEL_MAPDEV_MAX)
+ #define APPLY_FILTERS_MINE_MAX	(TC_FILTER_MAX * (TC_DEVICE_MAX + 1))
+@@ -67,7 +68,8 @@ struct observed {
+  * @retries: the runs of the retry timer
+  * @audits: the audits
+  * @mismatches: the mismatches of all audits
+- * @held: the runs held while the OMCC was down
++ * @held: the runs held while the ONU was not operational or the OLT changed
++ *	  the MIB
+  * @tc_replaces: the qdiscs and filters installed
+  * @tc_deletes: the qdiscs and filters removed
+  * @link_creates: the GEM and gem-mapper network devices created
+@@ -139,8 +141,8 @@ struct apply_limits {
+  * @run: the timer of a scheduled run
+  * @retry: the timer of a retry after a failed run
+  * @audit: the timer of the periodic audit
+- * @settle_quiet: the timer that ends the settle once the OLT is quiet
+- * @settle_cap: the timer that ends the settle at the latest
++ * @quiet_timer: the timer that ends the wait for the OLT once it is quiet
++ * @cap_timer: the timer that ends the wait for the OLT at the latest
+  * @desired: the desired state the model built from the MIB
+  * @observed: what the kernel holds
+  * @filters: the desired filters of the data interface
+@@ -174,7 +176,7 @@ struct apply_limits {
+  *	   create
+  * @settling: the reconciler waits for the OLT to provision after a MIB
+  *	      reset
+- * @settle_started: the OLT's provisioning started during the settle
++ * @provisioning: the OLT changed the MIB and is not quiet yet
+  * @pending: a run is scheduled
+  * @last_error: the text of the last failure
+  */
+@@ -182,8 +184,8 @@ struct apply {
+ 	struct ob_timer *run;
+ 	struct ob_timer *retry;
+ 	struct ob_timer *audit;
+-	struct ob_timer *settle_quiet;
+-	struct ob_timer *settle_cap;
++	struct ob_timer *quiet_timer;
++	struct ob_timer *cap_timer;
+ 	struct desired desired;
+ 	struct observed observed;
+ 	struct tc_filters filters;
+@@ -212,7 +214,7 @@ struct apply {
+ 	bool quiet;
+ 	bool armed;
+ 	bool settling;
+-	bool settle_started;
++	bool provisioning;
+ 	bool pending;
+ 	char last_error[APPLY_ERR_MAX];
+ };
+diff --git a/omcid/main.c b/omcid/main.c
+index 67bff59..89292b5 100644
+--- a/omcid/main.c
++++ b/omcid/main.c
+@@ -114,14 +114,13 @@ static void core_seed(struct omci *omci)
+  * core_mib_changed - the OLT changed the MIB
+  * @omci: the core
+  *
+- * The change counts as activity of the settle; the reconciler runs soon.
++ * The reconciler decides when it runs, see apply_activity().
+  */
+ static void core_mib_changed(struct omci *omci)
+ {
+ 	struct omcid *onu = omci->priv;
+ 
+ 	apply_activity(onu, true);
+-	apply_schedule(onu);
+ 	omcid_status_event(onu, "omci.provision");
+ }
+ 
+@@ -305,7 +304,7 @@ static void omcc_state_update(struct omcid *onu)
+  * @len: its length
+  *
+  * The request goes into the frame ring and counts as activity of the
+- * settle before the core runs it.
++ * OLT before the core runs it.
+  */
+ static void omcc_rx(struct omcc *omcc, const uint8_t *pdu, size_t len)
+ {
+diff --git a/omcid/test/test_apply.c b/omcid/test/test_apply.c
+index 8b4b48f..60030fa 100644
+--- a/omcid/test/test_apply.c
++++ b/omcid/test/test_apply.c
+@@ -5,8 +5,9 @@
+  *
+  * The reconciler against a fake kernel: the order of the creates; a
+  * second run that changes nothing; the deletes a MIB reset arms and the
+- * settle that holds them until the OLT provisions again; what omcid
+- * declares to the distribution for a bridge and its ports.
++ * settle that holds them until the OLT provisions again; the runs that
++ * wait while the OLT changes the MIB; what omcid declares to the
++ * distribution for a bridge and its ports.
+  */
+ #include <errno.h>
+ #include <string.h>
+@@ -194,10 +195,10 @@ static void test_mib_reset(void)
+ 	CHECK_EQ(apply_run(&onu), 0);
+ 	CHECK_EQ(deletes_logged(), 0);
+ 	CHECK(fake.n_gems > 0);
+-	CHECK(fake_timer_armed(onu.apply.settle_cap));
++	CHECK(fake_timer_armed(onu.apply.cap_timer));
+ 
+ 	fake_backend.log_text[0] = '\0';
+-	fake_timer_fire(onu.apply.settle_cap);
++	fake_timer_fire(onu.apply.cap_timer);
+ 	CHECK(fake_log_has("<5>apply: gem3000 deleted"));
+ 	CHECK(!onu.apply.settling);
+ 	CHECK_EQ(fake.refusals, 0);
+@@ -239,18 +240,18 @@ static void test_mib_reset_settle(void)
+ 	CHECK_EQ(fake.n_gems, gems);
+ 
+ 	apply_activity(&onu, false);
+-	CHECK(!fake_timer_armed(onu.apply.settle_quiet));
++	CHECK(!fake_timer_armed(onu.apply.quiet_timer));
+ 
+ 	sfu_fill();
+ 	apply_activity(&onu, true);
+-	CHECK(fake_timer_armed(onu.apply.settle_quiet));
+-	CHECK_EQ(fake_timer_ms(onu.apply.settle_quiet), APPLY_SETTLE_QUIET_MS);
++	CHECK(fake_timer_armed(onu.apply.quiet_timer));
++	CHECK_EQ(fake_timer_ms(onu.apply.quiet_timer), APPLY_SETTLE_QUIET_MS);
+ 	CHECK_EQ(apply_run(&onu), 0);
+ 	CHECK_EQ(fake.n_log, 0);
+ 
+-	fake_timer_fire(onu.apply.settle_quiet);
++	fake_timer_fire(onu.apply.quiet_timer);
+ 	CHECK(!onu.apply.settling);
+-	CHECK(!fake_timer_armed(onu.apply.settle_cap));
++	CHECK(!fake_timer_armed(onu.apply.cap_timer));
+ 	CHECK_EQ(fake.n_log, 0);
+ 	CHECK_EQ(fake.n_gems, gems);
+ 	CHECK_EQ(fake.refusals, 0);
+@@ -262,8 +263,8 @@ static void test_mib_reset_settle(void)
+  * test_mib_reset_settle_cap - the settle ends at its cap
+  *
+  * An OLT that stays active keeps the quiet timer armed; the cap timer ends
+- * the settle anyway. The deletes then go out; activity after the settle
+- * arms no quiet timer.
++ * the settle anyway. The deletes then go out; a PDU after the settle that
++ * changes nothing arms no quiet timer.
+  */
+ static void test_mib_reset_settle_cap(void)
+ {
+@@ -274,18 +275,124 @@ static void test_mib_reset_settle_cap(void)
+ 	mib_clear(fx_mib);
+ 	mib_init(fx_mib);
+ 	apply_arm(&onu);
+-	CHECK_EQ(fake_timer_ms(onu.apply.settle_cap), APPLY_SETTLE_MAX_MS);
++	CHECK_EQ(fake_timer_ms(onu.apply.cap_timer), APPLY_SETTLE_MAX_MS);
+ 	apply_activity(&onu, true);
+ 	apply_activity(&onu, false);
+-	CHECK(fake_timer_armed(onu.apply.settle_quiet));
++	CHECK(fake_timer_armed(onu.apply.quiet_timer));
+ 
+-	fake_timer_fire(onu.apply.settle_cap);
++	fake_timer_fire(onu.apply.cap_timer);
+ 	CHECK(!onu.apply.settling);
+-	CHECK(!fake_timer_armed(onu.apply.settle_quiet));
++	CHECK(!fake_timer_armed(onu.apply.quiet_timer));
+ 	CHECK_EQ(fake.n_gems, 0);
+ 
++	apply_activity(&onu, false);
++	CHECK(!fake_timer_armed(onu.apply.quiet_timer));
++	mib_clear(fx_mib);
++}
++
++static void test_change_recreate(void)
++{
++	struct mib_inst *port;
++	uint16_t port_id;
++	uint64_t held;
++
++	setup();
++	sfu_fill();
++	apply_arm(&onu);
++	fake_timer_fire(onu.apply.cap_timer);
++	CHECK_EQ(fake.n_gems, 1);
++	port = mib_inst_find(fx_mib, ME_CLASS_GEM_CTP,
++			     onu.apply.desired.gems[0].me_id);
++	port_id = mib_attr_uint(port, 1);
++	fake.n_log = 0;
++	held = onu.apply.stats.held;
++
++	attr(port, 1, 0);
++	apply_activity(&onu, true);
++	CHECK_EQ(fake_timer_ms(onu.apply.quiet_timer), APPLY_SETTLE_QUIET_MS);
++	CHECK_EQ(fake_timer_ms(onu.apply.cap_timer), APPLY_CHANGE_MAX_MS);
++	apply_schedule(&onu);
++	fake_timer_fire(onu.apply.run);
++	CHECK_EQ(onu.apply.stats.held, held + 1);
++	CHECK_EQ(fake.n_log, 0);
++
++	attr(port, 1, port_id);
++	apply_activity(&onu, true);
++	fake_timer_fire(onu.apply.quiet_timer);
++	CHECK(!fake_timer_armed(onu.apply.cap_timer));
++	CHECK_EQ(fake.n_log, 0);
++	CHECK_EQ(fake.n_gems, 1);
++	CHECK_EQ(apply_audit(&onu), 0);
++	mib_clear(fx_mib);
++}
++
++static void test_change_delete(void)
++{
++	setup();
++	sfu_fill();
++	apply_arm(&onu);
++	fake_timer_fire(onu.apply.cap_timer);
++	CHECK_EQ(fake.n_gems, 1);
++
++	mib_clear(fx_mib);
++	mib_init(fx_mib);
++	apply_activity(&onu, true);
++	apply_activity(&onu, false);
++	CHECK_EQ(fake.n_gems, 1);
++	fake_timer_fire(onu.apply.cap_timer);
++	CHECK(!fake_timer_armed(onu.apply.quiet_timer));
++	CHECK_EQ(fake.n_gems, 0);
++	CHECK_EQ(apply_audit(&onu), 0);
++}
++
++static void test_change_audit(void)
++{
++	uint64_t audits, mismatches;
++
++	setup();
++	sfu_fill();
++	CHECK_EQ(apply_run(&onu), 0);
++	audits = onu.apply.stats.audits;
++	mismatches = onu.apply.stats.mismatches;
++
+ 	apply_activity(&onu, true);
+-	CHECK(!fake_timer_armed(onu.apply.settle_quiet));
++	fake.n_gems = 0;
++	fake_timer_fire(onu.apply.audit);
++	CHECK_EQ(onu.apply.stats.audits, audits);
++	CHECK_EQ(onu.apply.stats.mismatches, mismatches);
++	CHECK(!fake_timer_armed(onu.apply.run));
++	CHECK(fake_timer_armed(onu.apply.audit));
++
++	fake_timer_fire(onu.apply.quiet_timer);
++	CHECK_EQ(fake.n_gems, 1);
++	CHECK_EQ(onu.apply.last_mismatches, 0);
++	mib_clear(fx_mib);
++}
++
++static void test_change_limits(void)
++{
++	struct mib_inst *mapper;
++	unsigned int warnings;
++
++	setup();
++	sfu_fill();
++	CHECK_EQ(apply_run(&onu), 0);
++	warnings = fake_backend.logs[LOG_WARNING];
++
++	mapper = inst(ME_CLASS_MAPPER, T_BARE_MAPPER);
++	apply_activity(&onu, true);
++	apply_run(&onu);
++	CHECK_EQ(fake_backend.logs[LOG_WARNING], warnings);
++	mib_inst_delete(fx_mib, mapper);
++	apply_activity(&onu, true);
++	fake_timer_fire(onu.apply.quiet_timer);
++	CHECK_EQ(fake_backend.logs[LOG_WARNING], warnings);
++
++	inst(ME_CLASS_MAPPER, T_BARE_MAPPER);
++	apply_activity(&onu, true);
++	fake_timer_fire(onu.apply.quiet_timer);
++	CHECK_EQ(onu.apply.limits.bridges, 1);
++	CHECK_EQ(fake_backend.logs[LOG_WARNING], warnings + 1);
+ 	mib_clear(fx_mib);
+ }
+ 
+@@ -606,7 +713,7 @@ static void test_limits_settle(void)
+ 	CHECK_EQ(onu.apply.desired.bridges_unsupported, 1);
+ 	CHECK_EQ(fake_backend.logs[LOG_WARNING], warnings);
+ 
+-	fake_timer_fire(onu.apply.settle_cap);
++	fake_timer_fire(onu.apply.cap_timer);
+ 	CHECK_EQ(onu.apply.limits.bridges, 1);
+ 	CHECK_EQ(fake_backend.logs[LOG_WARNING], warnings + 1);
+ 	mib_clear(fx_mib);
+@@ -904,7 +1011,7 @@ static void test_filters_of_others(void)
+ 	mib_init(fx_mib);
+ 	apply_arm(&onu);
+ 	CHECK_EQ(apply_run(&onu), 0);
+-	fake_timer_fire(onu.apply.settle_cap);
++	fake_timer_fire(onu.apply.cap_timer);
+ 	CHECK(!onu.apply.settling);
+ 	CHECK_EQ(fake_log_count("clsact-del"), 0);
+ 	CHECK(fake_clsact(lan1));
+@@ -1348,7 +1455,7 @@ static void test_alloc_swap_settle(void)
+ 	CHECK(apply_run(&onu) > 0);
+ 	CHECK_EQ(fake.tcont_alloc[1], 1024);
+ 	CHECK_EQ(fake.tcont_alloc[2], 1025);
+-	fake_timer_fire(onu.apply.settle_cap);
++	fake_timer_fire(onu.apply.cap_timer);
+ 	CHECK(!onu.apply.settling);
+ 	CHECK_EQ(fake.tcont_alloc[1], 1025);
+ 	CHECK_EQ(fake.tcont_alloc[2], 1024);
+@@ -1367,6 +1474,10 @@ int main(void)
+ 	test_mib_reset();
+ 	test_mib_reset_settle();
+ 	test_mib_reset_settle_cap();
++	test_change_recreate();
++	test_change_delete();
++	test_change_audit();
++	test_change_limits();
+ 	test_mcast();
+ 	test_veip_flood();
+ 	test_veip_mapdev();
+diff --git a/omcid/test/test_runtime.c b/omcid/test/test_runtime.c
+index 2d7e838..ca8fa6e 100644
+--- a/omcid/test/test_runtime.c
++++ b/omcid/test/test_runtime.c
+@@ -382,6 +382,31 @@ static void test_omcc_request(void)
+ 	t_stop();
+ }
+ 
++static void test_change_waits(void)
++{
++	uint64_t commits;
++
++	t_start(PON_PLOAM_STATE_O5);
++	fake_timer_fire(onu->apply.run);
++	commits = onu->apply.stats.commits;
++
++	t_olt_send(T_TCI, OMCI_MT_GET, T_CLASS_ONU_DATA, 0);
++	CHECK(!onu->apply.provisioning);
++	t_olt_send(T_TCI + 1, OMCI_MT_CREATE, ME_CLASS_GEM_CTP, T_EXTRA_ME);
++	CHECK(mib_inst_find(&onu->omci.mib, ME_CLASS_GEM_CTP, T_EXTRA_ME));
++	CHECK(onu->apply.provisioning);
++	CHECK(!onu->apply.settling);
++	CHECK(!fake_timer_armed(onu->apply.run));
++	CHECK_EQ(onu->apply.stats.commits, commits);
++
++	t_olt_send(T_TCI + 2, OMCI_MT_DELETE, ME_CLASS_GEM_CTP, T_EXTRA_ME);
++	CHECK_EQ(fake_timer_ms(onu->apply.quiet_timer), APPLY_SETTLE_QUIET_MS);
++	fake_timer_fire(onu->apply.quiet_timer);
++	CHECK(!onu->apply.provisioning);
++	CHECK_EQ(onu->apply.stats.commits, commits + 1);
++	t_stop();
++}
++
+ /**
+  * test_audit_fails - the audit method answers an error for a failed dump
+  */
+@@ -1023,6 +1048,7 @@ int main(void)
+ 	test_config_long();
+ 	test_config_password();
+ 	test_omcc_request();
++	test_change_waits();
+ 	test_audit_fails();
+ 	test_iphost_status_fails();
+ 	test_ploam_mib_reset();
+-- 
+2.34.1
+

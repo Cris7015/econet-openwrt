@@ -1,0 +1,1069 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 16:26:51 +0100
+Subject: [PATCH] omcid: decide for the data first in the control frame filters
+
+A frame that is no control frame met all 126 control frame filters of
+pon0. The flower classifier dissects a frame and looks it up once per set
+of keys, and the filters used 16 sets for each number of tags. So each data
+frame took 48 dissections and lookups there, whatever its tags. On an
+EN751221 (MIPS 24Kc) this limits routed TCP to 18.8 Mbit/s; the same run
+without the filters gives 95.2 Mbit/s.
+
+Build the filters as four chains:
+
+- TC_CHAIN_CONTROL first passes the TCP segments with FIN, SYN and RST
+  clear. Without a number of tags, flower keys the last Ethertype, so two
+  filters with one set of keys cover IPv4 and IPv6, with any tags and in a
+  PPPoE session. Then it leads the frames of each number of tags in scope
+  to the next chain.
+- TC_CHAIN_CONTROL_TYPE decides by Ethertype and IP protocol. A TCP segment
+  that gets there has FIN, SYN or RST set.
+- TC_CHAIN_CONTROL_UDP decides by port.
+- TC_CHAIN_CONTROL_DNS6 keeps the match of DNS over IPv6, which takes no
+  DNS in a PPPoE session behind a tag.
+
+A TCP data segment now takes one lookup in these chains instead of 49 with
+the catch-all, a UDP data frame five. 32 filters replace 127.
+
+Each control frame keeps its priority and each other frame its queue. One
+kind of frame differs: flower looks into a tagged HSR, PRP or batman-adv
+frame, so a control frame inside one now takes the control queue, as it
+does without a tag.
+
+The model test runs each kind of frame through the filters the way the
+classifier does and compares the priority with the list of 42 control
+frames, for 0 to 3 tags. It also bounds the lookups of a data frame.
+
+The README said that no policer meters a control frame. The filters come
+after the policer of the GEM port; drop that statement.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ omcid/README.md         |  41 +++-
+ omcid/apply/tcrules.c   | 239 +++++++++---------
+ omcid/apply/tcrules.h   |   3 +
+ omcid/test/test_model.c | 528 +++++++++++++++++++++++++++++++++-------
+ 4 files changed, 591 insertions(+), 220 deletions(-)
+
+diff --git a/omcid/README.md b/omcid/README.md
+index 8586d1b..05a6d1a 100644
+--- a/omcid/README.md
++++ b/omcid/README.md
+@@ -911,9 +911,11 @@ On the VEIP path omcid puts the frames that keep a service up on queue 6
+ of their T-CONT, one below the queue of the OMCI channel. A full data
+ queue then does not delay them.
+ 
+-The rules are flower filters on the egress of `pon0`. They are in the
+-chain of the GEM port queues and come before them. A frame that matches
+-takes `skb->priority` 6 and leaves the chain.
++The rules are flower filters on the egress of `pon0`, in chains that a
++frame reaches after the queue rule and the policer of its GEM port. A frame
++that matches takes `skb->priority` 6 and passes. ITU-T G.988 asks for no
++such rule, and the OLT does not provision it; the list and the queue are
++the choice of omcid.
+ 
+ The list is the one of the Airoha vendor driver, `isPriorityPkt()`:
+ 
+@@ -930,20 +932,33 @@ The list is the one of the Airoha vendor driver, `isPriorityPkt()`:
+ | TCP connection control | IPv4 and IPv6, a segment with FIN, SYN or RST set |
+ 
+ IPv4 and IPv6 match as the payload of an Ethernet frame and as the
+-payload of a PPPoE session. Each rule exists three times: for a frame
+-without a tag, with one tag and with two tags. That is 42 rules for each
+-number of tags and 126 in all. omcid installs them while a VEIP service
+-exists. Untagged control frames keep their priority unless the mapper of
+-`pon0` sends every P-bit to one GEM port, because their priority is also
+-their P-bit.
++payload of a PPPoE session, for a frame without a tag, with one tag and
++with two tags. omcid installs the rules while a VEIP service exists.
++Untagged control frames keep their priority unless the mapper of `pon0`
++sends every P-bit to one GEM port, because their priority is also their
++P-bit.
++
++The kernel reads the headers of a frame and looks it up once for each set
++of keys that the filters of a chain use, until a filter matches. So the
++filters are four chains that decide for the data first:
++
++| Chain | Filters, in order |
++|---|---|
++| 4 | TCP over IPv4 or IPv6 with FIN, SYN and RST clear passes, at any number of tags and in a PPPoE session. Frames with 0, 1 or 2 tags go to chain 7. Every other frame passes. |
++| 7 | UDP goes to chain 8. TCP, ICMP over IPv4 and IGMP take the queue. ARP, PPPoE discovery, PPP control and neighbor discovery take it. |
++| 8 | DNS over IPv4 takes the queue, DNS over IPv6 goes to chain 9. DHCP and DHCPv6 take the queue. |
++| 9 | A frame with the IPv6 ethertype behind its tags takes the queue. |
++
++That is 32 filters. A TCP data segment takes one lookup in these chains, a
++UDP data frame five.
+ 
+ Limits:
+ 
+-- A control frame leaves the chain before the rule of its GEM port. The
+-  upstream traffic descriptor of the GEM port does not police it.
+ - The GEM network devices `gem<id>` and `iphost<k>` have no such rules.
+-- DNS over IPv6 inside a PPPoE session has no rule. The vendor driver
+-  has none.
++- DNS over IPv6 inside a PPPoE session takes the queue only without a
++  tag: flower then sees the ethertype of the packet in the session.
++- In a tagged HSR, PRP or batman-adv frame flower sees the packet inside,
++  so a control frame in it takes the queue.
+ - A flow that the forwarding engine took over does not pass tc.
+ 
+ ## After a MIB reset
+diff --git a/omcid/apply/tcrules.c b/omcid/apply/tcrules.c
+index 86ab887..19ae6b8 100644
+--- a/omcid/apply/tcrules.c
++++ b/omcid/apply/tcrules.c
+@@ -61,73 +61,94 @@ static const struct ip_variant ip_variants[] = {
+ };
+ 
+ /**
+- * struct control_frame - a protocol frame that takes the control queue
+- * @eth_type: the Ethertype
++ * struct control_rule - one step of the control frame classifier
++ * @chain: the chain of the filter
++ * @step: the order in @chain, added to TC_PRIO_CONTROL
++ * @next_chain: the chain that decides, 0 when this rule decides
++ * @data: the frame is data and keeps its queue
++ * @eth_type: the Ethertype behind the tags and behind a PPPoE session
+  * @ppp_proto: the PPP protocol in a PPPoE session, 0 for any
+  * @ip_proto: the IP protocol, 0 for any
+  * @src_port: the source port, 0 for any
+  * @dst_port: the destination port, 0 for any
+  * @icmp_type: the ICMPv6 type, 0 for any
+- * @tcp_flags: the TCP flags that must be set, 0 for any
+  * @tcp_flags_clear: the TCP flags that must be clear, 0 for any
+- * @plain_only: match the frame only outside a PPPoE session
+  */
+-struct control_frame {
++struct control_rule {
++	uint8_t chain;
++	uint8_t step;
++	uint8_t next_chain;
++	bool data;
+ 	uint16_t eth_type;
+ 	uint16_t ppp_proto;
+ 	uint8_t ip_proto;
+ 	uint16_t src_port;
+ 	uint16_t dst_port;
+ 	uint8_t icmp_type;
+-	uint8_t tcp_flags;
+ 	uint8_t tcp_flags_clear;
+-	bool plain_only;
+ };
+ 
+-static const struct control_frame control_frames[] = {
+-	{ .eth_type = ETH_TYPE_ARP },
+-	{ .eth_type = ETH_TYPE_PPPOE_DISC },
+-	{ .eth_type = ETH_TYPE_PPPOE_SESS, .ppp_proto = PPP_PROTO_LCP },
+-	{ .eth_type = ETH_TYPE_PPPOE_SESS, .ppp_proto = PPP_PROTO_IPCP },
+-	{ .eth_type = ETH_TYPE_PPPOE_SESS, .ppp_proto = PPP_PROTO_IPV6CP },
+-	{ .eth_type = ETH_TYPE_PPPOE_SESS, .ppp_proto = PPP_PROTO_CHAP },
+-	{ .eth_type = ETH_TYPE_PPPOE_SESS, .ppp_proto = PPP_PROTO_C057 },
+-	{ .eth_type = ETH_TYPE_IPV4, .ip_proto = IP_PROTO_UDP,
+-	  .src_port = PORT_DHCP_CLIENT, .dst_port = PORT_DHCP_SERVER },
+-	{ .eth_type = ETH_TYPE_IPV4, .ip_proto = IP_PROTO_UDP,
+-	  .src_port = PORT_DHCP_SERVER, .dst_port = PORT_DHCP_CLIENT },
+-	{ .eth_type = ETH_TYPE_IPV4, .ip_proto = IP_PROTO_UDP,
+-	  .dst_port = PORT_DNS },
+-	{ .eth_type = ETH_TYPE_IPV4, .ip_proto = IP_PROTO_ICMP },
+-	{ .eth_type = ETH_TYPE_IPV4, .ip_proto = IP_PROTO_IGMP },
+-	{ .eth_type = ETH_TYPE_IPV4, .ip_proto = IP_PROTO_TCP,
+-	  .tcp_flags = TCP_HDR_FIN },
+-	{ .eth_type = ETH_TYPE_IPV4, .ip_proto = IP_PROTO_TCP,
+-	  .tcp_flags = TCP_HDR_SYN, .tcp_flags_clear = TCP_HDR_FIN },
+-	{ .eth_type = ETH_TYPE_IPV4, .ip_proto = IP_PROTO_TCP,
+-	  .tcp_flags = TCP_HDR_RST,
+-	  .tcp_flags_clear = TCP_HDR_FIN | TCP_HDR_SYN },
+-	{ .eth_type = ETH_TYPE_IPV6, .ip_proto = IP_PROTO_ICMPV6,
++static const struct control_rule control_rules[] = {
++	{ .chain = TC_CHAIN_CONTROL, .data = true, .eth_type = ETH_TYPE_IPV4,
++	  .ip_proto = IP_PROTO_TCP,
++	  .tcp_flags_clear = TCP_HDR_FIN | TCP_HDR_SYN | TCP_HDR_RST },
++	{ .chain = TC_CHAIN_CONTROL, .data = true, .eth_type = ETH_TYPE_IPV6,
++	  .ip_proto = IP_PROTO_TCP,
++	  .tcp_flags_clear = TCP_HDR_FIN | TCP_HDR_SYN | TCP_HDR_RST },
++	{ .chain = TC_CHAIN_CONTROL_TYPE, .next_chain = TC_CHAIN_CONTROL_UDP,
++	  .eth_type = ETH_TYPE_IPV4, .ip_proto = IP_PROTO_UDP },
++	{ .chain = TC_CHAIN_CONTROL_TYPE, .next_chain = TC_CHAIN_CONTROL_UDP,
++	  .eth_type = ETH_TYPE_IPV6, .ip_proto = IP_PROTO_UDP },
++	{ .chain = TC_CHAIN_CONTROL_TYPE, .eth_type = ETH_TYPE_IPV4,
++	  .ip_proto = IP_PROTO_TCP },
++	{ .chain = TC_CHAIN_CONTROL_TYPE, .eth_type = ETH_TYPE_IPV6,
++	  .ip_proto = IP_PROTO_TCP },
++	{ .chain = TC_CHAIN_CONTROL_TYPE, .eth_type = ETH_TYPE_IPV4,
++	  .ip_proto = IP_PROTO_ICMP },
++	{ .chain = TC_CHAIN_CONTROL_TYPE, .eth_type = ETH_TYPE_IPV4,
++	  .ip_proto = IP_PROTO_IGMP },
++	{ .chain = TC_CHAIN_CONTROL_TYPE, .step = 1, .eth_type = ETH_TYPE_ARP },
++	{ .chain = TC_CHAIN_CONTROL_TYPE, .step = 1,
++	  .eth_type = ETH_TYPE_PPPOE_DISC },
++	{ .chain = TC_CHAIN_CONTROL_TYPE, .step = 1,
++	  .eth_type = ETH_TYPE_PPPOE_SESS, .ppp_proto = PPP_PROTO_LCP },
++	{ .chain = TC_CHAIN_CONTROL_TYPE, .step = 1,
++	  .eth_type = ETH_TYPE_PPPOE_SESS, .ppp_proto = PPP_PROTO_IPCP },
++	{ .chain = TC_CHAIN_CONTROL_TYPE, .step = 1,
++	  .eth_type = ETH_TYPE_PPPOE_SESS, .ppp_proto = PPP_PROTO_IPV6CP },
++	{ .chain = TC_CHAIN_CONTROL_TYPE, .step = 1,
++	  .eth_type = ETH_TYPE_PPPOE_SESS, .ppp_proto = PPP_PROTO_CHAP },
++	{ .chain = TC_CHAIN_CONTROL_TYPE, .step = 1,
++	  .eth_type = ETH_TYPE_PPPOE_SESS, .ppp_proto = PPP_PROTO_C057 },
++	{ .chain = TC_CHAIN_CONTROL_TYPE, .step = 1,
++	  .eth_type = ETH_TYPE_IPV6, .ip_proto = IP_PROTO_ICMPV6,
+ 	  .icmp_type = ICMPV6_TYPE_ROUTER_SOL },
+-	{ .eth_type = ETH_TYPE_IPV6, .ip_proto = IP_PROTO_ICMPV6,
++	{ .chain = TC_CHAIN_CONTROL_TYPE, .step = 1,
++	  .eth_type = ETH_TYPE_IPV6, .ip_proto = IP_PROTO_ICMPV6,
+ 	  .icmp_type = ICMPV6_TYPE_ROUTER_ADV },
+-	{ .eth_type = ETH_TYPE_IPV6, .ip_proto = IP_PROTO_ICMPV6,
++	{ .chain = TC_CHAIN_CONTROL_TYPE, .step = 1,
++	  .eth_type = ETH_TYPE_IPV6, .ip_proto = IP_PROTO_ICMPV6,
+ 	  .icmp_type = ICMPV6_TYPE_NEIGH_SOL },
+-	{ .eth_type = ETH_TYPE_IPV6, .ip_proto = IP_PROTO_ICMPV6,
++	{ .chain = TC_CHAIN_CONTROL_TYPE, .step = 1,
++	  .eth_type = ETH_TYPE_IPV6, .ip_proto = IP_PROTO_ICMPV6,
+ 	  .icmp_type = ICMPV6_TYPE_NEIGH_ADV },
+-	{ .eth_type = ETH_TYPE_IPV6, .ip_proto = IP_PROTO_UDP,
+-	  .src_port = PORT_DHCPV6_SERVER, .dst_port = PORT_DHCPV6_CLIENT },
+-	{ .eth_type = ETH_TYPE_IPV6, .ip_proto = IP_PROTO_UDP,
+-	  .src_port = PORT_DHCPV6_CLIENT, .dst_port = PORT_DHCPV6_SERVER },
+-	{ .eth_type = ETH_TYPE_IPV6, .ip_proto = IP_PROTO_UDP,
+-	  .dst_port = PORT_DNS, .plain_only = true },
+-	{ .eth_type = ETH_TYPE_IPV6, .ip_proto = IP_PROTO_TCP,
+-	  .tcp_flags = TCP_HDR_FIN },
+-	{ .eth_type = ETH_TYPE_IPV6, .ip_proto = IP_PROTO_TCP,
+-	  .tcp_flags = TCP_HDR_SYN, .tcp_flags_clear = TCP_HDR_FIN },
+-	{ .eth_type = ETH_TYPE_IPV6, .ip_proto = IP_PROTO_TCP,
+-	  .tcp_flags = TCP_HDR_RST,
+-	  .tcp_flags_clear = TCP_HDR_FIN | TCP_HDR_SYN },
++	{ .chain = TC_CHAIN_CONTROL_UDP, .eth_type = ETH_TYPE_IPV4,
++	  .ip_proto = IP_PROTO_UDP, .dst_port = PORT_DNS },
++	{ .chain = TC_CHAIN_CONTROL_UDP, .next_chain = TC_CHAIN_CONTROL_DNS6,
++	  .eth_type = ETH_TYPE_IPV6, .ip_proto = IP_PROTO_UDP,
++	  .dst_port = PORT_DNS },
++	{ .chain = TC_CHAIN_CONTROL_UDP, .step = 1, .eth_type = ETH_TYPE_IPV4,
++	  .ip_proto = IP_PROTO_UDP, .src_port = PORT_DHCP_CLIENT,
++	  .dst_port = PORT_DHCP_SERVER },
++	{ .chain = TC_CHAIN_CONTROL_UDP, .step = 1, .eth_type = ETH_TYPE_IPV4,
++	  .ip_proto = IP_PROTO_UDP, .src_port = PORT_DHCP_SERVER,
++	  .dst_port = PORT_DHCP_CLIENT },
++	{ .chain = TC_CHAIN_CONTROL_UDP, .step = 1, .eth_type = ETH_TYPE_IPV6,
++	  .ip_proto = IP_PROTO_UDP, .src_port = PORT_DHCPV6_SERVER,
++	  .dst_port = PORT_DHCPV6_CLIENT },
++	{ .chain = TC_CHAIN_CONTROL_UDP, .step = 1, .eth_type = ETH_TYPE_IPV6,
++	  .ip_proto = IP_PROTO_UDP, .src_port = PORT_DHCPV6_CLIENT,
++	  .dst_port = PORT_DHCPV6_SERVER },
+ };
+ 
+ /**
+@@ -2372,80 +2393,60 @@ static void downstream_police_compile(struct tc_filters *out,
+ }
+ 
+ /**
+- * control_emit - one filter that queues a control frame
++ * control_rule_compile - the filter of one step of the classifier
+  * @out: the filters
+- * @vlans: the number of tags
+- * @frame: the control frame
+- * @eth_type: the Ethertype
+- * @ppp_proto: the PPP protocol, 0 for any
+- *
+- * The frame takes queue TC_CONTROL_PRIORITY.
++ * @rule: the step
+  */
+-static void control_emit(struct tc_filters *out, int vlans,
+-			 const struct control_frame *frame, uint16_t eth_type,
+-			 uint16_t ppp_proto)
++static void control_rule_compile(struct tc_filters *out,
++				 const struct control_rule *rule)
+ {
+-	struct oa_filter *tf = filter_new(out, OA_EGRESS, TC_CHAIN_CONTROL,
+-					  TC_PRIO_CONTROL + vlans);
++	struct oa_filter *tf = filter_new(out, OA_EGRESS, rule->chain,
++					  TC_PRIO_CONTROL + rule->step);
+ 
+ 	if (!tf)
+ 		return;
+-	tf->match.vlans = vlans;
+-	tf->match.eth_type = eth_type;
+-	tf->match.ppp_proto = ppp_proto;
+-	tf->match.ip_proto = frame->ip_proto;
+-	tf->match.src_port = frame->src_port;
+-	tf->match.dst_port = frame->dst_port;
+-	tf->match.tcp_flags = frame->tcp_flags;
+-	tf->match.tcp_flags_clear = frame->tcp_flags_clear;
+-	if (frame->icmp_type)
+-		tf->match.icmp_type = frame->icmp_type;
+-	tf->priority = TC_CONTROL_PRIORITY;
+-}
+-
+-/**
+- * ip_variant_carries - whether an IP variant carries an IP family
+- * @iv: the IP variant
+- * @family: ETH_TYPE_IPV4 or ETH_TYPE_IPV6
+- *
+- * Return: true when the frames of @iv carry packets of @family.
+- */
+-static bool ip_variant_carries(const struct ip_variant *iv, uint16_t family)
+-{
+-	if (iv->eth_type != ETH_TYPE_PPPOE_SESS)
+-		return iv->eth_type == family;
+-	return iv->ppp_proto ==
+-	       (family == ETH_TYPE_IPV4 ? PPP_PROTO_IPV4 : PPP_PROTO_IPV6);
++	tf->match.eth_type = rule->eth_type;
++	tf->match.ppp_proto = rule->ppp_proto;
++	tf->match.ip_proto = rule->ip_proto;
++	tf->match.src_port = rule->src_port;
++	tf->match.dst_port = rule->dst_port;
++	tf->match.tcp_flags_clear = rule->tcp_flags_clear;
++	if (rule->icmp_type)
++		tf->match.icmp_type = rule->icmp_type;
++	if (rule->next_chain) {
++		tf->control = OA_CTL_GOTO_CHAIN;
++		tf->goto_chain = rule->next_chain;
++		return;
++	}
++	if (!rule->data)
++		tf->priority = TC_CONTROL_PRIORITY;
+ }
+ 
+ /**
+- * control_frame_compile - the filters of one control frame
++ * control_depth_compile - let the frames of one tag depth be control frames
+  * @out: the filters
+  * @vlans: the number of tags
+- * @frame: the control frame
+  *
+- * An IP control frame takes one filter per IP variant of its family.
++ * The first filter leads the frames to TC_CHAIN_CONTROL_TYPE. The second
++ * queues DNS over IPv6 whose Ethertype behind the tags is IPv6.
+  */
+-static void control_frame_compile(struct tc_filters *out, int vlans,
+-				  const struct control_frame *frame)
++static void control_depth_compile(struct tc_filters *out, int vlans)
+ {
+-	unsigned int variant;
++	struct oa_filter *tf = filter_new(out, OA_EGRESS, TC_CHAIN_CONTROL,
++					  TC_PRIO_CONTROL + 1);
+ 
+-	if (frame->eth_type != ETH_TYPE_IPV4 &&
+-	    frame->eth_type != ETH_TYPE_IPV6) {
+-		control_emit(out, vlans, frame, frame->eth_type,
+-			     frame->ppp_proto);
++	if (!tf)
+ 		return;
+-	}
+-	for (variant = 0; variant < ARRAY_SIZE(ip_variants); variant++) {
+-		const struct ip_variant *iv = &ip_variants[variant];
++	tf->match.vlans = vlans;
++	tf->control = OA_CTL_GOTO_CHAIN;
++	tf->goto_chain = TC_CHAIN_CONTROL_TYPE;
+ 
+-		if (!ip_variant_carries(iv, frame->eth_type))
+-			continue;
+-		if (iv->ppp_proto && frame->plain_only)
+-			continue;
+-		control_emit(out, vlans, frame, iv->eth_type, iv->ppp_proto);
+-	}
++	tf = filter_new(out, OA_EGRESS, TC_CHAIN_CONTROL_DNS6, TC_PRIO_CONTROL);
++	if (!tf)
++		return;
++	tf->match.vlans = vlans;
++	tf->match.eth_type = ETH_TYPE_IPV6;
++	tf->priority = TC_CONTROL_PRIORITY;
+ }
+ 
+ /**
+@@ -2454,13 +2455,21 @@ static void control_frame_compile(struct tc_filters *out, int vlans,
+  * @des: the desired state
+  *
+  * When the model holds a steering rule, each control frame with up to
+- * TC_CONTROL_VLANS_MAX tags takes queue TC_CONTROL_PRIORITY in
+- * TC_CHAIN_CONTROL; every other frame keeps its queue. The frames reach
+- * that chain after the policer of their GEM port, so a control frame
+- * counts against the traffic descriptor of its GEM port as the data does.
+- * The skb priority of an untagged frame is also its P-bit for the mapper
+- * of the data interface, so untagged control frames keep their priority
+- * unless that mapper sends every P-bit to one GEM port.
++ * TC_CONTROL_VLANS_MAX tags takes queue TC_CONTROL_PRIORITY; every other
++ * frame keeps its queue. The frames reach TC_CHAIN_CONTROL after the
++ * policer of their GEM port, so a control frame counts against the traffic
++ * descriptor of its GEM port as the data does. The skb priority of an
++ * untagged frame is also its P-bit for the mapper of the data interface, so
++ * untagged control frames keep their priority unless that mapper sends
++ * every P-bit to one GEM port.
++ *
++ * The flower classifier dissects a frame and looks it up once per set of
++ * keys, until a filter matches. So the first filters of TC_CHAIN_CONTROL
++ * pass the TCP segments with FIN, SYN and RST clear, at any number of tags
++ * and in a PPPoE session. TC_CHAIN_CONTROL_TYPE reads the Ethertype and the
++ * IP protocol, where every TCP segment left is a control frame.
++ * TC_CHAIN_CONTROL_UDP reads the ports. A frame that meets no filter in
++ * these two chains passes with its queue.
+  */
+ static void control_compile(struct tc_filters *out, const struct desired *des)
+ {
+@@ -2469,11 +2478,11 @@ static void control_compile(struct tc_filters *out, const struct desired *des)
+ 
+ 	if (!des->n_maps)
+ 		return;
++	for (i = 0; i < ARRAY_SIZE(control_rules); i++)
++		control_rule_compile(out, &control_rules[i]);
+ 	vlans = mapdev_uniform(&des->veip_mapper) ? 0 : 1;
+-	for (; vlans <= TC_CONTROL_VLANS_MAX; vlans++) {
+-		for (i = 0; i < ARRAY_SIZE(control_frames); i++)
+-			control_frame_compile(out, vlans, &control_frames[i]);
+-	}
++	for (; vlans <= TC_CONTROL_VLANS_MAX; vlans++)
++		control_depth_compile(out, vlans);
+ 	catch_all(out, OA_EGRESS, TC_CHAIN_CONTROL, OA_CTL_PASS, 0);
+ }
+ 
+diff --git a/omcid/apply/tcrules.h b/omcid/apply/tcrules.h
+index e20cd9e..fd00ac1 100644
+--- a/omcid/apply/tcrules.h
++++ b/omcid/apply/tcrules.h
+@@ -35,6 +35,9 @@
+ #define TC_CHAIN_CONTROL	4
+ #define TC_CHAIN_PORT_MAC	5
+ #define TC_CHAIN_RATE		6
++#define TC_CHAIN_CONTROL_TYPE	7
++#define TC_CHAIN_CONTROL_UDP	8
++#define TC_CHAIN_CONTROL_DNS6	9
+ #define TC_CHAIN_GEM_BASE	16
+ #define TC_CHAIN_MAC_BASE	(TC_CHAIN_GEM_BASE + MODEL_GEM_MAX)
+ #define TC_CHAIN_DS_POLICE	0
+diff --git a/omcid/test/test_model.c b/omcid/test/test_model.c
+index e77476c..10be862 100644
+--- a/omcid/test/test_model.c
++++ b/omcid/test/test_model.c
+@@ -28,6 +28,7 @@
+ #define T_POP	OA_VLAN_POP
+ #define T_PUSH	OA_VLAN_PUSH
+ #define T_MOD	OA_VLAN_MODIFY
++#define T_CONTROL_FILTERS	32
+ 
+ /**
+  * struct t_ds_row - one tagging rule and the downstream inverse it expects
+@@ -93,7 +94,7 @@ static struct tc_filters color_before, color_after;
+ static struct tc_plan plan;
+ 
+ /**
+- * struct control_want - the match of one control frame filter
++ * struct control_want - what one control frame carries
+  * @eth_type: the Ethertype, 0 for any
+  * @ppp_proto: the PPP protocol, 0 for any
+  * @ip_proto: the IP protocol, 0 for any
+@@ -156,6 +157,13 @@ static const struct control_want control_wants[] = {
+ 	WANT_IPV6(0x8864, 0x0057),
+ };
+ 
++static const uint16_t t_ip_types[][2] = {
++	{ ETH_TYPE_IPV4, 0 },
++	{ ETH_TYPE_IPV6, 0 },
++	{ ETH_TYPE_PPPOE_SESS, PPP_PROTO_IPV4 },
++	{ ETH_TYPE_PPPOE_SESS, PPP_PROTO_IPV6 },
++};
++
+ /**
+  * filter_find - a filter by direction, chain and outer tag
+  * @fs: the filter set
+@@ -613,110 +621,452 @@ static void test_queue_rules(void)
+ }
+ 
+ /**
+- * control_match_is - whether a flower match is one control frame match
+- * @match: the match of a filter
+- * @want: the control frame match
++ * struct t_frame - what cls_flower reads from a frame
++ * @vlans: the number of tags
++ * @eth_type: the Ethertype behind the tags
++ * @ppp_proto: the PPP protocol of a PPPoE session, 0 outside one
++ * @ip_proto: the IP protocol, 0 without an IP header
++ * @src_port: the source port
++ * @dst_port: the destination port
++ * @icmp_type: the ICMP type
++ * @tcp_flags: the TCP flags
++ */
++struct t_frame {
++	int vlans;
++	uint16_t eth_type;
++	uint16_t ppp_proto;
++	uint8_t ip_proto;
++	uint16_t src_port;
++	uint16_t dst_port;
++	uint8_t icmp_type;
++	uint8_t tcp_flags;
++};
++
++/**
++ * t_inner_type - the Ethertype a PPP protocol stands for
++ * @eth_type: the Ethertype behind the tags
++ * @ppp_proto: the PPP protocol, 0 outside a PPPoE session
++ *
++ * The flow dissector goes on into the IP packet of a PPPoE session and
++ * reports its Ethertype.
+  *
+- * Return: true when every field of @match equals the field of @want.
++ * Return: the Ethertype cls_flower keys as the last one.
+  */
+-static bool control_match_is(const struct oa_match *match,
+-			     const struct control_want *want)
++static uint16_t t_inner_type(uint16_t eth_type, uint16_t ppp_proto)
+ {
+-	return match->eth_type == want->eth_type &&
+-	       match->ppp_proto == want->ppp_proto &&
+-	       match->ip_proto == want->ip_proto &&
+-	       match->src_port == want->src_port &&
+-	       match->dst_port == want->dst_port &&
+-	       match->icmp_type == want->icmp_type &&
+-	       match->tcp_flags == want->tcp_flags &&
+-	       match->tcp_flags_clear == want->tcp_flags_clear;
++	if (eth_type != ETH_TYPE_PPPOE_SESS)
++		return eth_type;
++	if (ppp_proto == PPP_PROTO_IPV4)
++		return ETH_TYPE_IPV4;
++	if (ppp_proto == PPP_PROTO_IPV6)
++		return ETH_TYPE_IPV6;
++	return eth_type;
+ }
+ 
+ /**
+- * control_filter_check - the fixed part of a control frame filter
+- * @filter: the filter
+- * @vlans: the number of tags it must match
++ * t_type_hit - whether the Ethertype keys of a filter take a frame
++ * @match: the keys
++ * @frame: the frame
+  *
+- * A control frame filter matches only its protocol fields at its tag
+- * depth. It sets priority 6 and passes the frame without a policer, a VLAN
+- * action or a mirror.
++ * A filter with a number of tags of 1 or 2 also keys the Ethertype behind
++ * the tags; one without keys the last Ethertype only.
++ *
++ * Return: true when they do.
+  */
+-static void control_filter_check(const struct oa_filter *filter, int vlans)
++static bool t_type_hit(const struct oa_match *match,
++		       const struct t_frame *frame)
+ {
+-	static const uint8_t no_mac[6];
+-
+-	CHECK_EQ(filter->match.vlans, vlans);
+-	CHECK_EQ(filter->match.tagged, -1);
+-	CHECK_EQ(filter->match.outer_vid, -1);
+-	CHECK_EQ(filter->match.outer_pbit, -1);
+-	CHECK_EQ(filter->match.outer_tpid, 0);
+-	CHECK_EQ(filter->match.inner_vid, -1);
+-	CHECK_EQ(filter->match.inner_pbit, -1);
+-	CHECK_EQ(filter->match.inner_tpid, 0);
+-	CHECK_EQ(filter->match.dscp, -1);
+-	CHECK_MEM(filter->match.dst_mask, no_mac, 6);
+-	CHECK_EQ(filter->priority, 6);
+-	CHECK_EQ(filter->control, OA_CTL_PASS);
+-	CHECK(!filter->police_set);
+-	CHECK_EQ(filter->n_vlan_ops, 0);
+-	CHECK_EQ(filter->mirred, OA_MIRRED_NONE);
++	if (!match->eth_type)
++		return true;
++	if (t_inner_type(match->eth_type, match->ppp_proto) !=
++	    t_inner_type(frame->eth_type, frame->ppp_proto))
++		return false;
++	if (match->vlans > 0 && match->eth_type != frame->eth_type)
++		return false;
++	return !match->ppp_proto || match->ppp_proto == frame->ppp_proto;
+ }
+ 
+ /**
+- * control_depth_check - the control frame filters of one tag depth
+- * @fs: the filter set
+- * @vlans: the number of tags
++ * t_filter_hit - whether a filter of the control chains takes a frame
++ * @match: the keys of the filter
++ * @frame: the frame
++ *
++ * Return: true when it does.
++ */
++static bool t_filter_hit(const struct oa_match *match,
++			 const struct t_frame *frame)
++{
++	uint8_t flags = match->tcp_flags | match->tcp_flags_clear;
++
++	return (match->vlans < 0 || match->vlans == frame->vlans) &&
++	       t_type_hit(match, frame) &&
++	       (!match->ip_proto || match->ip_proto == frame->ip_proto) &&
++	       (!match->src_port || match->src_port == frame->src_port) &&
++	       (!match->dst_port || match->dst_port == frame->dst_port) &&
++	       (match->icmp_type < 0 || match->icmp_type == frame->icmp_type) &&
++	       (frame->tcp_flags & flags) == match->tcp_flags;
++}
++
++/**
++ * t_mask - the set of keys of a filter as a number
++ * @match: the keys
++ *
++ * The Ethertype behind one or two tags is a key of its own.
++ *
++ * Return: a number that two filters share when they use the same keys.
++ */
++static uint32_t t_mask(const struct oa_match *match)
++{
++	int depth = match->eth_type ? match->vlans : 0;
++
++	return (match->vlans >= 0) | (depth > 0) << 1 | (depth > 1) << 2 |
++	       !!match->eth_type << 3 |
++	       !!match->ppp_proto << 4 | !!match->ip_proto << 5 |
++	       !!match->src_port << 6 | !!match->dst_port << 7 |
++	       (match->icmp_type >= 0) << 8 |
++	       (match->tcp_flags | match->tcp_flags_clear) << 16;
++}
++
++/**
++ * t_prio_next - the next priority of an egress chain
++ * @fs: the filters
++ * @chain: the chain
++ * @after: the priority before, 0 for the first
++ *
++ * Return: the priority, 0 when the chain ends.
++ */
++static uint32_t t_prio_next(const struct tc_filters *fs, uint8_t chain,
++			    uint32_t after)
++{
++	uint32_t next = 0;
++	unsigned int i;
++
++	for (i = 0; i < fs->n; i++) {
++		const struct oa_filter *filter = &fs->f[i];
++
++		if (filter->dir != OA_EGRESS || filter->chain != chain ||
++		    filter->prio <= after)
++			continue;
++		if (!next || filter->prio < next)
++			next = filter->prio;
++	}
++	return next;
++}
++
++/**
++ * t_prio_walk - look a frame up at one priority as cls_flower does
++ * @fs: the filters
++ * @chain: the chain
++ * @prio: the priority
++ * @frame: the frame
++ * @lookups: the lookups so far, one per set of keys, counted up
+  *
+- * Every control frame match has exactly one filter at the priority of the
+- * depth; no other filter shares that priority.
++ * Return: the filter that takes the frame, or NULL.
+  */
+-static void control_depth_check(const struct tc_filters *fs, int vlans)
++static const struct oa_filter *t_prio_walk(const struct tc_filters *fs,
++					   uint8_t chain, uint32_t prio,
++					   const struct t_frame *frame,
++					   unsigned int *lookups)
+ {
+-	unsigned int j, i, total = 0;
++	const struct oa_filter *hit = NULL;
++	uint32_t masks[16], mask;
++	unsigned int i, j, n = 0;
+ 
++	for (i = 0; i < fs->n; i++) {
++		const struct oa_filter *filter = &fs->f[i];
++
++		if (filter->dir != OA_EGRESS || filter->chain != chain ||
++		    filter->prio != prio)
++			continue;
++		mask = t_mask(&filter->match);
++		for (j = 0; j < n && masks[j] != mask; j++)
++			;
++		if (j == n && !hit && n < ARRAY_SIZE(masks))
++			masks[n++] = mask;
++		if (!hit && t_filter_hit(&filter->match, frame))
++			hit = filter;
++	}
++	*lookups += n;
++	return hit;
++}
++
++/**
++ * t_control_walk - run a frame through the control chains
++ * @fs: the filters
++ * @frame: the frame
++ * @lookups: the lookups the frame takes
++ *
++ * Return: the skb priority the frame gets, -1 when it keeps its own.
++ */
++static int t_control_walk(const struct tc_filters *fs,
++			  const struct t_frame *frame, unsigned int *lookups)
++{
++	uint8_t chain = TC_CHAIN_CONTROL;
++	uint32_t prio = 0;
++
++	*lookups = 0;
++	while ((prio = t_prio_next(fs, chain, prio))) {
++		const struct oa_filter *hit =
++			t_prio_walk(fs, chain, prio, frame, lookups);
++
++		if (!hit)
++			continue;
++		if (hit->control != OA_CTL_GOTO_CHAIN)
++			return hit->priority;
++		chain = hit->goto_chain;
++		prio = 0;
++	}
++	return -1;
++}
++
++/**
++ * t_control_wanted - the priority the list of control frames asks for
++ * @frame: the frame
++ * @vlans_min: the fewest tags of a control frame
++ *
++ * Each entry of control_wants stands for one filter per number of tags.
++ *
++ * Return: 6 for a control frame, else -1.
++ */
++static int t_control_wanted(const struct t_frame *frame, int vlans_min)
++{
++	unsigned int i;
++
++	if (frame->vlans < vlans_min || frame->vlans > 2)
++		return -1;
+ 	for (i = 0; i < ARRAY_SIZE(control_wants); i++) {
+-		unsigned int found = 0;
++		const struct control_want *want = &control_wants[i];
++		const struct oa_match match = {
++			.vlans = frame->vlans,
++			.eth_type = want->eth_type,
++			.ppp_proto = want->ppp_proto,
++			.ip_proto = want->ip_proto,
++			.src_port = want->src_port,
++			.dst_port = want->dst_port,
++			.icmp_type = want->icmp_type,
++			.tcp_flags = want->tcp_flags,
++			.tcp_flags_clear = want->tcp_flags_clear,
++		};
++
++		if (t_filter_hit(&match, frame))
++			return 6;
++	}
++	return -1;
++}
+ 
+-		for (j = 0; j < fs->n; j++) {
+-			const struct oa_filter *filter = &fs->f[j];
++/**
++ * t_control_same - a frame gets the priority the list asks for
++ * @fs: the filters
++ * @frame: the frame
++ * @vlans_min: the fewest tags of a control frame
++ *
++ * Return: true when it does.
++ */
++static bool t_control_same(const struct tc_filters *fs,
++			   const struct t_frame *frame, int vlans_min)
++{
++	unsigned int lookups;
++	int got = t_control_walk(fs, frame, &lookups);
++	int want = t_control_wanted(frame, vlans_min);
+ 
+-			if (filter->dir != OA_EGRESS ||
+-			    filter->chain != TC_CHAIN_CONTROL ||
+-			    filter->prio != TC_PRIO_CONTROL + vlans ||
+-			    !control_match_is(&filter->match,
+-					      &control_wants[i]))
+-				continue;
+-			control_filter_check(filter, vlans);
+-			found++;
++	if (got == want)
++		return true;
++	fprintf(stderr,
++		"control: %d tags %#x ppp %#x ip %u ports %u %u icmp %u flags %#x: %d, not %d\n",
++		frame->vlans, frame->eth_type, frame->ppp_proto,
++		frame->ip_proto, frame->src_port, frame->dst_port,
++		frame->icmp_type, frame->tcp_flags, got, want);
++	return false;
++}
++
++/**
++ * t_control_ip_check - the IP frames of one Ethertype and number of tags
++ * @fs: the filters
++ * @base: the frame without its IP fields
++ * @vlans_min: the fewest tags of a control frame
++ *
++ * Return: the number of frames with a wrong priority.
++ */
++static unsigned int t_control_ip_check(const struct tc_filters *fs,
++				       const struct t_frame *base,
++				       int vlans_min)
++{
++	static const uint16_t ports[] = {
++		0, 52, 53, 54, 66, 67, 68, 69, 443, 545, 546, 547, 548, 40000,
++	};
++	unsigned int i, bad = 0;
++
++	for (i = 0; i < 256; i++) {
++		struct t_frame frame = *base;
++
++		frame.ip_proto = i;
++		bad += !t_control_same(fs, &frame, vlans_min);
++		frame.ip_proto = IP_PROTO_TCP;
++		frame.src_port = 443;
++		frame.dst_port = 53;
++		frame.tcp_flags = i;
++		bad += !t_control_same(fs, &frame, vlans_min);
++		frame = *base;
++		frame.ip_proto = IP_PROTO_ICMP;
++		frame.icmp_type = i;
++		bad += !t_control_same(fs, &frame, vlans_min);
++		frame.ip_proto = IP_PROTO_ICMPV6;
++		bad += !t_control_same(fs, &frame, vlans_min);
++	}
++	for (i = 0; i < ARRAY_SIZE(ports) * ARRAY_SIZE(ports); i++) {
++		struct t_frame frame = *base;
++
++		frame.ip_proto = IP_PROTO_UDP;
++		frame.src_port = ports[i / ARRAY_SIZE(ports)];
++		frame.dst_port = ports[i % ARRAY_SIZE(ports)];
++		bad += !t_control_same(fs, &frame, vlans_min);
++	}
++	return bad;
++}
++
++/**
++ * t_control_check - every kind of frame gets the priority the list asks for
++ * @fs: the filters
++ * @vlans_min: the fewest tags of a control frame
++ *
++ * The frames have 0 to 3 tags and each Ethertype and PPP protocol of the
++ * list, and one of each beside it. The IP frames go through every IP
++ * protocol, every set of TCP flags, every ICMP type and the pairs of the
++ * ports of the list and their neighbors.
++ */
++static void t_control_check(const struct tc_filters *fs, int vlans_min)
++{
++	static const uint16_t eth_types[] = {
++		0x0800, 0x86dd, 0x0806, 0x8863, 0x88cc, 0x8864,
++	};
++	static const uint16_t ppp_protos[] = {
++		0x0021, 0x0057, 0xc021, 0x8021, 0x8057, 0xc223, 0xc057, 0xc023,
++	};
++	const unsigned int kinds =
++		ARRAY_SIZE(eth_types) + ARRAY_SIZE(ppp_protos) - 1;
++	unsigned int i, bad = 0;
++
++	for (i = 0; i < 4 * kinds; i++) {
++		unsigned int kind = i % kinds;
++		struct t_frame frame = { .vlans = i / kinds };
++		uint16_t inner;
++
++		if (kind < ARRAY_SIZE(eth_types) - 1) {
++			frame.eth_type = eth_types[kind];
++		} else {
++			frame.eth_type = ETH_TYPE_PPPOE_SESS;
++			frame.ppp_proto =
++				ppp_protos[kind - ARRAY_SIZE(eth_types) + 1];
+ 		}
+-		CHECK_EQ(found, 1);
++		bad += !t_control_same(fs, &frame, vlans_min);
++		inner = t_inner_type(frame.eth_type, frame.ppp_proto);
++		if (inner == ETH_TYPE_IPV4 || inner == ETH_TYPE_IPV6)
++			bad += t_control_ip_check(fs, &frame, vlans_min);
+ 	}
+-	for (j = 0; j < fs->n; j++) {
+-		if (fs->f[j].dir == OA_EGRESS &&
+-		    fs->f[j].chain == TC_CHAIN_CONTROL &&
+-		    fs->f[j].prio == TC_PRIO_CONTROL + vlans)
+-			total++;
++	CHECK_EQ(bad, 0);
++}
++
++/**
++ * t_control_entries_check - each entry of the list takes the control queue
++ * @fs: the filters
++ *
++ * One frame per entry and number of tags; a frame of three tags keeps its
++ * queue.
++ */
++static void t_control_entries_check(const struct tc_filters *fs)
++{
++	unsigned int i, lookups;
++
++	for (i = 0; i < 4 * ARRAY_SIZE(control_wants); i++) {
++		const struct control_want *want =
++			&control_wants[i % ARRAY_SIZE(control_wants)];
++		const struct t_frame frame = {
++			.vlans = i / ARRAY_SIZE(control_wants),
++			.eth_type = want->eth_type,
++			.ppp_proto = want->ppp_proto,
++			.ip_proto = want->ip_proto,
++			.src_port = want->src_port,
++			.dst_port = want->dst_port,
++			.icmp_type = want->icmp_type < 0 ? 0 : want->icmp_type,
++			.tcp_flags = want->tcp_flags,
++		};
++
++		CHECK_EQ(t_control_walk(fs, &frame, &lookups),
++			 frame.vlans > 2 ? -1 : 6);
++	}
++}
++
++/**
++ * t_control_cost_check - the lookups of a data frame in the control chains
++ * @fs: the filters
++ *
++ * A TCP segment with ACK and PSH takes one lookup at any number of tags, in
++ * a PPPoE session and outside one; a UDP frame takes five.
++ */
++static void t_control_cost_check(const struct tc_filters *fs)
++{
++	unsigned int i, lookups;
++
++	for (i = 0; i < 4 * ARRAY_SIZE(t_ip_types); i++) {
++		struct t_frame frame = {
++			.vlans = i / ARRAY_SIZE(t_ip_types),
++			.eth_type = t_ip_types[i % ARRAY_SIZE(t_ip_types)][0],
++			.ppp_proto = t_ip_types[i % ARRAY_SIZE(t_ip_types)][1],
++			.ip_proto = IP_PROTO_TCP,
++			.src_port = 40000,
++			.dst_port = 443,
++			.tcp_flags = 0x18,
++		};
++
++		CHECK_EQ(t_control_walk(fs, &frame, &lookups), -1);
++		CHECK_EQ(lookups, 1);
++		if (frame.vlans > 2)
++			continue;
++		frame.ip_proto = IP_PROTO_UDP;
++		frame.tcp_flags = 0;
++		CHECK_EQ(t_control_walk(fs, &frame, &lookups), -1);
++		CHECK_EQ(lookups, 5);
+ 	}
+-	CHECK_EQ(total, ARRAY_SIZE(control_wants));
++}
++
++/**
++ * t_control_chain - whether a chain belongs to the control frames
++ * @chain: the chain
++ *
++ * Return: true for the four chains of the control frames.
++ */
++static bool t_control_chain(uint8_t chain)
++{
++	return chain == TC_CHAIN_CONTROL || chain == TC_CHAIN_CONTROL_TYPE ||
++	       chain == TC_CHAIN_CONTROL_UDP || chain == TC_CHAIN_CONTROL_DNS6;
+ }
+ 
+ /**
+  * control_filters - the control frame filters of a filter set
+  * @fs: the filter set
+  *
+- * Return: the number of egress control chain filters at a control frame
+- * priority.
++ * A filter outside the control chains must not set the control queue; one
++ * inside them neither polices nor changes nor mirrors the frame.
++ *
++ * Return: the number of egress filters in the control chains.
+  */
+ static unsigned int control_filters(const struct tc_filters *fs)
+ {
+ 	unsigned int i, n = 0;
+ 
+ 	for (i = 0; i < fs->n; i++) {
+-		if (fs->f[i].dir == OA_EGRESS &&
+-		    fs->f[i].chain == TC_CHAIN_CONTROL &&
+-		    fs->f[i].prio >= TC_PRIO_CONTROL &&
+-		    fs->f[i].prio < TC_PRIO_RULES)
+-			n++;
++		const struct oa_filter *filter = &fs->f[i];
++
++		if (filter->dir != OA_EGRESS)
++			continue;
++		if (!t_control_chain(filter->chain)) {
++			CHECK(filter->priority != TC_CONTROL_PRIORITY);
++			continue;
++		}
++		CHECK(!filter->police_set);
++		CHECK_EQ(filter->n_vlan_ops, 0);
++		CHECK_EQ(filter->mirred, OA_MIRRED_NONE);
++		n++;
+ 	}
+ 	return n;
+ }
+@@ -724,36 +1074,30 @@ static unsigned int control_filters(const struct tc_filters *fs)
+ /**
+  * test_control_frames - control frames go to a high priority queue
+  *
+- * The VEIP service gets the 42 control frame filters at each of the tag
+- * depths 0, 1 and 2. A TCP segment takes the filter of its first flag of
+- * FIN, SYN and RST only. The SFU bridge gets none; the VEIP bridge with a
+- * flood GEM port gets all of them. The control frames take their queue in
+- * a chain of their own that the frames reach only after the policer of
+- * their GEM port, so no filter of the queue chain sets their queue.
++ * The VEIP service gives each control frame with 0, 1 or 2 tags priority 6
++ * and leaves every other frame alone. The SFU bridge gets no control
++ * filters; the VEIP bridge with a flood GEM port gets all of them. The
++ * control frames take their queue in chains of their own that the frames
++ * reach only after the policer of their GEM port, so no filter of the queue
++ * chain sets their queue.
+  */
+ static void test_control_frames(void)
+ {
+ 	struct tc_filters fs;
+ 	struct desired des;
+-	unsigned int i;
+-	int vlans;
+ 
+ 	CHECK_EQ(ARRAY_SIZE(control_wants), 42);
+ 	CHECK(TC_PRIO_MCAST < TC_PRIO_CONTROL);
+-	CHECK(TC_PRIO_CONTROL + 2 < TC_PRIO_RULES);
++	CHECK(TC_PRIO_CONTROL + 1 < TC_PRIO_RULES);
+ 
+ 	mib_fill(SCHED_POLICY_STRICT);
+ 	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	tcrules_compile(&des, &fs);
+ 	CHECK_EQ(fs.dropped, 0);
+-	for (vlans = 0; vlans <= 2; vlans++)
+-		control_depth_check(&fs, vlans);
+-	CHECK_EQ(control_filters(&fs), 3 * ARRAY_SIZE(control_wants));
+-	for (i = 0; i < fs.n; i++) {
+-		if (fs.f[i].dir == OA_EGRESS &&
+-		    fs.f[i].chain == TC_CHAIN_QUEUE)
+-			CHECK(fs.f[i].priority != TC_CONTROL_PRIORITY);
+-	}
++	CHECK_EQ(control_filters(&fs), T_CONTROL_FILTERS);
++	t_control_entries_check(&fs);
++	t_control_check(&fs, 0);
++	t_control_cost_check(&fs);
+ 	mib_clear(fx_mib);
+ 
+ 	sfu_fill();
+@@ -766,7 +1110,8 @@ static void test_control_frames(void)
+ 	veip_mcast_fill(1);
+ 	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
+ 	tcrules_compile(&des, &fs);
+-	CHECK_EQ(control_filters(&fs), 3 * ARRAY_SIZE(control_wants));
++	CHECK_EQ(control_filters(&fs), T_CONTROL_FILTERS);
++	t_control_check(&fs, 0);
+ 	mib_clear(fx_mib);
+ }
+ 
+@@ -3727,7 +4072,7 @@ static void test_veip_one_port(void)
+ 	CHECK(!filter_find(&fs, OA_EGRESS, TC_CHAIN_QUEUE, 1, -1, -1));
+ 	filter = filter_at(&fs, OA_EGRESS, TC_CHAIN_QUEUE, TC_PRIO_CATCH_ALL);
+ 	CHECK(filter && filter->control == OA_CTL_DROP);
+-	CHECK(filter_at(&fs, OA_EGRESS, TC_CHAIN_CONTROL, TC_PRIO_CONTROL));
++	t_control_check(&fs, 0);
+ 	mib_clear(fx_mib);
+ }
+ 
+@@ -3785,8 +4130,7 @@ static void test_untagged_priority(void)
+ 		CHECK_EQ(filter->priority, 6);
+ 		CHECK_EQ(filter->goto_chain, t_gem_chain(&des, 2307));
+ 	}
+-	CHECK(!filter_at(&fs, OA_EGRESS, TC_CHAIN_CONTROL, TC_PRIO_CONTROL));
+-	CHECK(filter_at(&fs, OA_EGRESS, TC_CHAIN_CONTROL, TC_PRIO_CONTROL + 1));
++	t_control_check(&fs, 1);
+ 
+ 	attr(ctp, 4, 0x800e);
+ 	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
