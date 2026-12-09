@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 07:34:51 +0100
+Subject: [PATCH] libpon: name the start-up failure and equipment error alarms
+
+The kernel reports two more defects of a G-PON device in the alarm bitmap:
+suf, the ranging of the ONU failed, and pee, the OLT cannot send GEM and
+OMCC frames. Without a name pon alarms, pon monitor and the log of omcid
+show "?".
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ libpon/names.c           | 2 ++
+ libpon/test/test_names.c | 2 ++
+ 2 files changed, 4 insertions(+)
+
+diff --git a/libpon/names.c b/libpon/names.c
+index e168346..4426a2d 100644
+--- a/libpon/names.c
++++ b/libpon/names.c
+@@ -27,6 +27,8 @@ static const char * const ploam_names[] = {
+ 
+ static const char * const alarm_names[] = {
+ 	[PON_ALARM_LODS] = "lods",
++	[PON_ALARM_SUF] = "suf",
++	[PON_ALARM_PEE] = "pee",
+ };
+ 
+ static const char * const event_names[] = {
+diff --git a/libpon/test/test_names.c b/libpon/test/test_names.c
+index 841b92b..bdd6896 100644
+--- a/libpon/test/test_names.c
++++ b/libpon/test/test_names.c
+@@ -23,6 +23,8 @@ static void names_enum_test(void)
+ 	CHECK_STR(pon_mode_name(PON_MODE_XGS_PON + 1), "?");
+ 	CHECK_STR(pon_ploam_state_name(PON_PLOAM_STATE_O5), "O5");
+ 	CHECK_STR(pon_alarm_name(PON_ALARM_LODS), "lods");
++	CHECK_STR(pon_alarm_name(PON_ALARM_SUF), "suf");
++	CHECK_STR(pon_alarm_name(PON_ALARM_PEE), "pee");
+ 	CHECK_STR(pon_event_type_name(PON_EVENT_TYPE_TCONT_DEALLOC),
+ 		  "tcont-dealloc");
+ 	CHECK_STR(pon_event_type_name(PON_EVENT_TYPE_OMCC_UP), "omcc-up");

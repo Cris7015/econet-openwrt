@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 14:01:22 +0100
+Subject: [PATCH] libpon: decode the downstream frame errors of a G-PON device
+
+The kernel has a fourth group of TC layer counters, gtc: the downstream
+frames, the BIP errors in them, and the GEM headers with corrected and
+uncorrectable errors.
+
+Decode the group and name its counters. struct pon_tc_stats grows, so the
+users of the library need a new build.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ libpon/include/libpon/pon.h |  2 +-
+ libpon/names.c              | 11 +++++++++++
+ libpon/objects.c            |  4 ++++
+ libpon/test/test_decode.c   | 10 ++++++++++
+ libpon/test/test_names.c    |  1 +
+ 5 files changed, 27 insertions(+), 1 deletion(-)
+
+diff --git a/libpon/include/libpon/pon.h b/libpon/include/libpon/pon.h
+index f59d337..bddb93c 100644
+--- a/libpon/include/libpon/pon.h
++++ b/libpon/include/libpon/pon.h
+@@ -23,7 +23,7 @@
+ #define PON_OMCI_PDU_MIN	10
+ #define PON_OMCI_PDU_MAX	1976
+ #define PON_OMCI_BUFFER		(1024 * 1024)
+-#define PON_TC_GROUPS		(PON_TC_STATS_GROUP_PLOAM_US + 1)
++#define PON_TC_GROUPS		(PON_TC_STATS_GROUP_GTC + 1)
+ #define PON_TC_GROUP_COUNTERS	PON_A_XGTC_STATS_MAX
+ #define PON_TC_GROUPS_ALL	0
+ 
+diff --git a/libpon/names.c b/libpon/names.c
+index 8fe2b1c..861571e 100644
+--- a/libpon/names.c
++++ b/libpon/names.c
+@@ -89,10 +89,18 @@ static const char * const ploam_us_stat_names[] = {
+ 	[PON_A_PLOAM_US_STATS_TX_SLEEP_REQUEST] = "tx-sleep-request",
+ };
+ 
++static const char * const gtc_stat_names[] = {
++	[PON_A_GTC_STATS_RX_FRAMES] = "rx-frames",
++	[PON_A_GTC_STATS_BIP_ERRORS] = "bip-errors",
++	[PON_A_GTC_STATS_GEM_HEC_CORRECTED] = "gem-hec-corrected",
++	[PON_A_GTC_STATS_GEM_HEC_UNCORRECTABLE] = "gem-hec-uncorrectable",
++};
++
+ static const char * const tc_group_names[] = {
+ 	[PON_TC_STATS_GROUP_XGTC] = "xgtc",
+ 	[PON_TC_STATS_GROUP_PLOAM_DS] = "ploam-ds",
+ 	[PON_TC_STATS_GROUP_PLOAM_US] = "ploam-us",
++	[PON_TC_STATS_GROUP_GTC] = "gtc",
+ };
+ 
+ static const struct {
+@@ -108,6 +116,9 @@ static const struct {
+ 	[PON_TC_STATS_GROUP_PLOAM_US] = {
+ 		ploam_us_stat_names, ARRAY_SIZE(ploam_us_stat_names)
+ 	},
++	[PON_TC_STATS_GROUP_GTC] = {
++		gtc_stat_names, ARRAY_SIZE(gtc_stat_names)
++	},
+ };
+ 
+ /**
+diff --git a/libpon/objects.c b/libpon/objects.c
+index aa72166..72b3053 100644
+--- a/libpon/objects.c
++++ b/libpon/objects.c
+@@ -122,6 +122,7 @@ static const struct nla_policy tc_stats_policy[PON_A_TC_STATS_MAX + 1] = {
+ 	[PON_A_TC_STATS_XGTC] = { .type = NLA_NESTED },
+ 	[PON_A_TC_STATS_PLOAM_DS] = { .type = NLA_NESTED },
+ 	[PON_A_TC_STATS_PLOAM_US] = { .type = NLA_NESTED },
++	[PON_A_TC_STATS_GTC] = { .type = NLA_NESTED },
+ };
+ 
+ static const struct nla_policy tc_group_policy[PON_TC_GROUP_COUNTERS + 1] = {
+@@ -141,6 +142,9 @@ static const struct {
+ 	[PON_TC_STATS_GROUP_PLOAM_US] = {
+ 		PON_A_TC_STATS_PLOAM_US, PON_A_PLOAM_US_STATS_MAX
+ 	},
++	[PON_TC_STATS_GROUP_GTC] = {
++		PON_A_TC_STATS_GTC, PON_A_GTC_STATS_MAX
++	},
+ };
+ 
+ static const struct nla_policy omci_stats_policy[PON_A_OMCI_STATS_MAX + 1] = {
+diff --git a/libpon/test/test_decode.c b/libpon/test/test_decode.c
+index 44eff26..9606540 100644
+--- a/libpon/test/test_decode.c
++++ b/libpon/test/test_decode.c
+@@ -187,6 +187,10 @@ static void decode_tc_stats_test(void)
+ 	nest = nla_nest_start(msg, PON_A_TC_STATS_PLOAM_US);
+ 	nla_put_u32(msg, PON_A_PLOAM_US_STATS_TX_PLOAM, 7);
+ 	nla_nest_end(msg, nest);
++	nest = nla_nest_start(msg, PON_A_TC_STATS_GTC);
++	nla_put_u64(msg, PON_A_GTC_STATS_RX_FRAMES, 1ull << 33);
++	nla_put_u32(msg, PON_A_GTC_STATS_BIP_ERRORS, 0);
++	nla_nest_end(msg, nest);
+ 	CHECK_EQ(lp_tc_stats_decode(msg, &stats), 0);
+ 	CHECK_EQ(stats.dev_id, 2);
+ 	CHECK(pon_tc_stats_has(&stats, PON_TC_STATS_GROUP_XGTC,
+@@ -200,6 +204,12 @@ static void decode_tc_stats_test(void)
+ 	CHECK_EQ(stats.group[PON_TC_STATS_GROUP_PLOAM_DS].has, 0);
+ 	CHECK_EQ(stats.group[PON_TC_STATS_GROUP_PLOAM_US]
+ 		 .counter[PON_A_PLOAM_US_STATS_TX_PLOAM], 7);
++	CHECK_EQ(stats.group[PON_TC_STATS_GROUP_GTC]
++		 .counter[PON_A_GTC_STATS_RX_FRAMES], 1ull << 33);
++	CHECK(pon_tc_stats_has(&stats, PON_TC_STATS_GROUP_GTC,
++			       PON_A_GTC_STATS_BIP_ERRORS));
++	CHECK(!pon_tc_stats_has(&stats, PON_TC_STATS_GROUP_GTC,
++				PON_A_GTC_STATS_GEM_HEC_CORRECTED));
+ 	CHECK(!pon_tc_stats_has(&stats, PON_TC_GROUPS, 1));
+ 	nlmsg_free(msg);
+ }
+diff --git a/libpon/test/test_names.c b/libpon/test/test_names.c
+index 5cc1bee..6f85d8c 100644
+--- a/libpon/test/test_names.c
++++ b/libpon/test/test_names.c
+@@ -15,6 +15,7 @@ static void names_enum_test(void)
+ 		[PON_TC_STATS_GROUP_XGTC] = PON_A_XGTC_STATS_MAX,
+ 		[PON_TC_STATS_GROUP_PLOAM_DS] = PON_A_PLOAM_DS_STATS_MAX,
+ 		[PON_TC_STATS_GROUP_PLOAM_US] = PON_A_PLOAM_US_STATS_MAX,
++		[PON_TC_STATS_GROUP_GTC] = PON_A_GTC_STATS_MAX,
+ 	};
+ 	unsigned int counter, group;
+ 

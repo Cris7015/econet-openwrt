@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 14:01:43 +0100
+Subject: [PATCH] libpon: decode the state of the upstream FEC
+
+The kernel reports with the attribute upstream-fec of fec-get whether the
+MAC adds FEC to the upstream. The counters are those of the downstream.
+
+Add the member upstream_fec to struct pon_fec_stats. It reads -1 when the
+kernel does not report the state. The decoder gets the lp_ prefix of the
+others so that the test can call it.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ libpon/include/libpon/pon.h |  4 ++++
+ libpon/internal.h           |  1 +
+ libpon/objects.c            | 10 ++++++----
+ libpon/test/test_decode.c   | 21 +++++++++++++++++++++
+ 4 files changed, 32 insertions(+), 4 deletions(-)
+
+diff --git a/libpon/include/libpon/pon.h b/libpon/include/libpon/pon.h
+index bddb93c..6d43f5a 100644
+--- a/libpon/include/libpon/pon.h
++++ b/libpon/include/libpon/pon.h
+@@ -239,6 +239,9 @@ struct pon_gem_stats {
+  * @corrected_bytes: the bytes FEC corrected
+  * @total_codewords: the codewords received
+  * @seconds: the seconds with at least one uncorrectable codeword
++ * @upstream_fec: 1 while the MAC adds FEC to the upstream, 0 while it does
++ *		  not, or -1 when the kernel did not say. The counters are
++ *		  those of the downstream
+  */
+ struct pon_fec_stats {
+ 	uint32_t dev_id;
+@@ -247,6 +250,7 @@ struct pon_fec_stats {
+ 	uint64_t corrected_bytes;
+ 	uint64_t total_codewords;
+ 	uint64_t seconds;
++	int upstream_fec;
+ };
+ 
+ /**
+diff --git a/libpon/internal.h b/libpon/internal.h
+index d37c092..c827ec5 100644
+--- a/libpon/internal.h
++++ b/libpon/internal.h
+@@ -19,6 +19,7 @@ int lp_gem_decode(struct nl_msg *msg, struct pon_gem *out);
+ int lp_gem_map_decode(struct nl_msg *msg, struct pon_gem_map *out);
+ int lp_alarm_decode(struct nl_msg *msg, struct pon_alarms *out);
+ int lp_event_decode(struct nl_msg *msg, struct pon_event *out);
++int lp_fec_decode(struct nl_msg *msg, struct pon_fec_stats *out);
+ int lp_tc_stats_decode(struct nl_msg *msg, struct pon_tc_stats *out);
+ int lp_omci_stats_decode(struct nl_msg *msg, struct pon_omci_stats *out);
+ 
+diff --git a/libpon/objects.c b/libpon/objects.c
+index 72b3053..21abd94 100644
+--- a/libpon/objects.c
++++ b/libpon/objects.c
+@@ -115,6 +115,7 @@ static const struct nla_policy fec_policy[PON_A_FEC_MAX + 1] = {
+ 	[PON_A_FEC_CORRECTED_BYTES] = POLICY_UINT,
+ 	[PON_A_FEC_TOTAL_CODEWORDS] = POLICY_UINT,
+ 	[PON_A_FEC_SECONDS] = POLICY_UINT,
++	[PON_A_FEC_UPSTREAM_FEC] = POLICY_U8,
+ };
+ 
+ static const struct nla_policy tc_stats_policy[PON_A_TC_STATS_MAX + 1] = {
+@@ -483,14 +484,14 @@ static int stats_decode(struct nl_msg *msg, struct pon_gem_stats *out)
+ }
+ 
+ /**
+- * fec_decode - decode the FEC counters of a device
++ * lp_fec_decode - decode the FEC counters of a device
+  * @msg: the reply
+- * @out: the counters, overwritten
++ * @out: the counters, overwritten; an absent state reads -1
+  *
+  * Return: 0, or -1 when the reply lacks the device or an attribute has the
+  * wrong size.
+  */
+-static int fec_decode(struct nl_msg *msg, struct pon_fec_stats *out)
++int lp_fec_decode(struct nl_msg *msg, struct pon_fec_stats *out)
+ {
+ 	struct nlattr *tb[PON_A_FEC_MAX + 1];
+ 
+@@ -504,6 +505,7 @@ static int fec_decode(struct nl_msg *msg, struct pon_fec_stats *out)
+ 	out->corrected_bytes = attr_uint(tb[PON_A_FEC_CORRECTED_BYTES]);
+ 	out->total_codewords = attr_uint(tb[PON_A_FEC_TOTAL_CODEWORDS]);
+ 	out->seconds = attr_uint(tb[PON_A_FEC_SECONDS]);
++	out->upstream_fec = attr_int_u8(tb[PON_A_FEC_UPSTREAM_FEC]);
+ 	return 0;
+ }
+ 
+@@ -1399,7 +1401,7 @@ int pon_stats_dump(struct pon *pon, uint32_t dev_id, pon_gem_stats_cb cb,
+  */
+ static int fec_one(struct nl_msg *msg, void *out)
+ {
+-	return fec_decode(msg, out);
++	return lp_fec_decode(msg, out);
+ }
+ 
+ /**
+diff --git a/libpon/test/test_decode.c b/libpon/test/test_decode.c
+index 9606540..a2660dd 100644
+--- a/libpon/test/test_decode.c
++++ b/libpon/test/test_decode.c
+@@ -170,6 +170,26 @@ static void decode_event_test(void)
+ 	nlmsg_free(msg);
+ }
+ 
++/**
++ * decode_fec_test - an absent state of the upstream FEC reads -1
++ */
++static void decode_fec_test(void)
++{
++	struct nl_msg *msg = t_msg(PON_CMD_FEC_GET);
++	struct pon_fec_stats fec;
++
++	nla_put_u32(msg, PON_A_FEC_DEV_ID, 2);
++	nla_put_u32(msg, PON_A_FEC_SECONDS, 6);
++	CHECK_EQ(lp_fec_decode(msg, &fec), 0);
++	CHECK_EQ(fec.dev_id, 2);
++	CHECK_EQ(fec.seconds, 6);
++	CHECK_EQ(fec.upstream_fec, -1);
++	nla_put_u8(msg, PON_A_FEC_UPSTREAM_FEC, 1);
++	CHECK_EQ(lp_fec_decode(msg, &fec), 0);
++	CHECK_EQ(fec.upstream_fec, 1);
++	nlmsg_free(msg);
++}
++
+ /**
+  * decode_tc_stats_test - each group nest fills its own counters
+  */
+@@ -299,6 +319,7 @@ int main(void)
+ 	decode_gem_test();
+ 	decode_gem_map_test();
+ 	decode_event_test();
++	decode_fec_test();
+ 	decode_tc_stats_test();
+ 	decode_omci_stats_test();
+ 	decode_size_test();

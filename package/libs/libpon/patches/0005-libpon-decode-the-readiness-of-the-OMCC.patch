@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 15:03:39 +0100
+Subject: [PATCH] libpon: decode the readiness of the OMCC
+
+The kernel reports with the attribute omcc-ready of dev-get whether the OMCC
+can carry a PDU, and with the events omcc-up and omcc-down that it changed.
+
+Report the attribute with two flags of struct pon_dev_info: PON_DEV_F_OMCC
+says that the kernel sent it, PON_DEV_F_OMCC_READY that it is 1. A new member
+would grow the struct, which the library fills in the memory of the caller,
+and need a new soname. Add the names of the events.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ libpon/include/libpon/pon.h |  6 +++++-
+ libpon/names.c              |  2 ++
+ libpon/objects.c            |  6 ++++++
+ libpon/test/test_decode.c   | 14 ++++++++++++++
+ libpon/test/test_names.c    |  2 ++
+ 5 files changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/libpon/include/libpon/pon.h b/libpon/include/libpon/pon.h
+index 6d43f5a..796cdc9 100644
+--- a/libpon/include/libpon/pon.h
++++ b/libpon/include/libpon/pon.h
+@@ -38,6 +38,8 @@
+ #define PON_DEV_F_SERIAL	(1u << 10)
+ #define PON_DEV_F_REGISTRATION_ID (1u << 11)
+ #define PON_DEV_F_DISABLED	(1u << 13)
++#define PON_DEV_F_OMCC		(1u << 14)
++#define PON_DEV_F_OMCC_READY	(1u << 15)
+ 
+ #define PON_EVENT_F_ALLOC_ID	(1u << 0)
+ #define PON_EVENT_F_DEPTH	(1u << 1)
+@@ -92,7 +94,9 @@ struct pon_nl {
+ /**
+  * struct pon_dev_info - a PON device as the kernel reports it
+  * @dev_id: the device
+- * @has: one PON_DEV_F_ flag for each member below that the kernel sent
++ * @has: one PON_DEV_F_ flag for each member below that the kernel sent;
++ *	 PON_DEV_F_OMCC when the kernel says whether the OMCC is ready and
++ *	 PON_DEV_F_OMCC_READY when it is
+  * @ifindex: the ifindex of the PON data network device
+  * @mode: the active enum pon_mode value
+  * @modes_cap: the modes the device supports, one bit per enum pon_mode
+diff --git a/libpon/names.c b/libpon/names.c
+index 861571e..e168346 100644
+--- a/libpon/names.c
++++ b/libpon/names.c
+@@ -34,6 +34,8 @@ static const char * const event_names[] = {
+ 	[PON_EVENT_TYPE_REBOOT_REQ] = "reboot-req",
+ 	[PON_EVENT_TYPE_TCONT_ALLOC] = "tcont-alloc",
+ 	[PON_EVENT_TYPE_TCONT_DEALLOC] = "tcont-dealloc",
++	[PON_EVENT_TYPE_OMCC_UP] = "omcc-up",
++	[PON_EVENT_TYPE_OMCC_DOWN] = "omcc-down",
+ };
+ 
+ static const char * const dir_names[] = {
+diff --git a/libpon/objects.c b/libpon/objects.c
+index 21abd94..b879122 100644
+--- a/libpon/objects.c
++++ b/libpon/objects.c
+@@ -59,6 +59,7 @@ static const struct nla_policy dev_policy[PON_A_DEV_MAX + 1] = {
+ 	[PON_A_DEV_RESPONSE_TIME] = POLICY_U32,
+ 	[PON_A_DEV_ENABLE] = POLICY_U8,
+ 	[PON_A_DEV_DISABLED] = { .type = NLA_FLAG },
++	[PON_A_DEV_OMCC_READY] = POLICY_U8,
+ };
+ 
+ static const struct nla_policy tcont_policy[PON_A_TCONT_MAX + 1] = {
+@@ -320,6 +321,11 @@ int lp_dev_decode(struct nl_msg *msg, struct pon_dev_info *out)
+ 		out->disabled = 1;
+ 		out->has |= PON_DEV_F_DISABLED;
+ 	}
++	if (tb[PON_A_DEV_OMCC_READY]) {
++		out->has |= PON_DEV_F_OMCC;
++		if (nla_get_u8(tb[PON_A_DEV_OMCC_READY]))
++			out->has |= PON_DEV_F_OMCC_READY;
++	}
+ 	if (tb[PON_A_DEV_SERIAL] &&
+ 	    nla_len(tb[PON_A_DEV_SERIAL]) == PON_SERIAL_LEN) {
+ 		memcpy(out->serial, nla_data(tb[PON_A_DEV_SERIAL]),
+diff --git a/libpon/test/test_decode.c b/libpon/test/test_decode.c
+index a2660dd..200a62c 100644
+--- a/libpon/test/test_decode.c
++++ b/libpon/test/test_decode.c
+@@ -65,6 +65,20 @@ static void decode_dev_test(void)
+ 	CHECK_EQ(dev.has, PON_DEV_F_PLOAM | PON_DEV_F_DISABLED);
+ 	CHECK_EQ(dev.disabled, 1);
+ 	nlmsg_free(msg);
++
++	msg = t_msg(PON_CMD_DEV_GET);
++	nla_put_u32(msg, PON_A_DEV_ID, 3);
++	nla_put_u8(msg, PON_A_DEV_OMCC_READY, 0);
++	CHECK_EQ(lp_dev_decode(msg, &dev), 0);
++	CHECK_EQ(dev.has, PON_DEV_F_OMCC);
++	nlmsg_free(msg);
++
++	msg = t_msg(PON_CMD_DEV_GET);
++	nla_put_u32(msg, PON_A_DEV_ID, 3);
++	nla_put_u8(msg, PON_A_DEV_OMCC_READY, 1);
++	CHECK_EQ(lp_dev_decode(msg, &dev), 0);
++	CHECK_EQ(dev.has, PON_DEV_F_OMCC | PON_DEV_F_OMCC_READY);
++	nlmsg_free(msg);
+ }
+ 
+ /**
+diff --git a/libpon/test/test_names.c b/libpon/test/test_names.c
+index 6f85d8c..841b92b 100644
+--- a/libpon/test/test_names.c
++++ b/libpon/test/test_names.c
+@@ -25,6 +25,8 @@ static void names_enum_test(void)
+ 	CHECK_STR(pon_alarm_name(PON_ALARM_LODS), "lods");
+ 	CHECK_STR(pon_event_type_name(PON_EVENT_TYPE_TCONT_DEALLOC),
+ 		  "tcont-dealloc");
++	CHECK_STR(pon_event_type_name(PON_EVENT_TYPE_OMCC_UP), "omcc-up");
++	CHECK_STR(pon_event_type_name(PON_EVENT_TYPE_OMCC_DOWN), "omcc-down");
+ 	CHECK_STR(pon_gem_key_ring_name(PON_GEM_KEY_RING_UNICAST_DOWNSTREAM),
+ 		  "unicast-downstream");
+ 	for (group = 0; group < PON_TC_GROUPS; group++) {

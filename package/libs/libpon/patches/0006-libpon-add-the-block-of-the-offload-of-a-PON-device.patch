@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 17:53:58 +0100
+Subject: [PATCH] libpon: add the block of the offload of a PON device
+
+The kernel keeps every flow of a device in software while a socket holds the
+block that offload-block-set sets, and reports it with the attribute
+offload-block of dev-get.
+
+Add pon_dev_offload_block_set(), which sends the request on the command
+socket, so the block ends with pon_close() or with the process. Report the
+attribute with two flags of struct pon_dev_info: PON_DEV_F_OFFLOAD says that
+the kernel sent it, PON_DEV_F_OFFLOAD_BLOCK that it is 1. The struct keeps
+its size. A repeated set drops the offloaded flows again.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ libpon/include/libpon/pon.h |  7 ++++++-
+ libpon/objects.c            | 27 +++++++++++++++++++++++++++
+ libpon/test/test_decode.c   | 14 ++++++++++++++
+ libpon/test/test_runner.c   | 22 ++++++++++++++++++++++
+ 4 files changed, 69 insertions(+), 1 deletion(-)
+
+diff --git a/libpon/include/libpon/pon.h b/libpon/include/libpon/pon.h
+index 796cdc9..0680b30 100644
+--- a/libpon/include/libpon/pon.h
++++ b/libpon/include/libpon/pon.h
+@@ -40,6 +40,8 @@
+ #define PON_DEV_F_DISABLED	(1u << 13)
+ #define PON_DEV_F_OMCC		(1u << 14)
+ #define PON_DEV_F_OMCC_READY	(1u << 15)
++#define PON_DEV_F_OFFLOAD	(1u << 16)
++#define PON_DEV_F_OFFLOAD_BLOCK	(1u << 17)
+ 
+ #define PON_EVENT_F_ALLOC_ID	(1u << 0)
+ #define PON_EVENT_F_DEPTH	(1u << 1)
+@@ -96,7 +98,9 @@ struct pon_nl {
+  * @dev_id: the device
+  * @has: one PON_DEV_F_ flag for each member below that the kernel sent;
+  *	 PON_DEV_F_OMCC when the kernel says whether the OMCC is ready and
+- *	 PON_DEV_F_OMCC_READY when it is
++ *	 PON_DEV_F_OMCC_READY when it is; PON_DEV_F_OFFLOAD when the kernel
++ *	 says whether a socket keeps every flow in software and
++ *	 PON_DEV_F_OFFLOAD_BLOCK when one does
+  * @ifindex: the ifindex of the PON data network device
+  * @mode: the active enum pon_mode value
+  * @modes_cap: the modes the device supports, one bit per enum pon_mode
+@@ -437,6 +441,7 @@ int pon_dev_dump(struct pon *pon, pon_dev_cb cb, void *arg);
+ int pon_dev_get(struct pon *pon, uint32_t dev_id, struct pon_dev_info *out);
+ int pon_dev_set(struct pon *pon, const struct pon_dev_config *cfg);
+ int pon_dev_msk_set(struct pon *pon, uint32_t dev_id, const uint8_t *msk);
++int pon_dev_offload_block_set(struct pon *pon, uint32_t dev_id, bool on);
+ int pon_bcast_key_set(struct pon *pon, uint32_t dev_id, uint32_t index,
+ 		      const uint8_t *key);
+ int pon_bcast_key_del(struct pon *pon, uint32_t dev_id, uint32_t index);
+diff --git a/libpon/objects.c b/libpon/objects.c
+index b879122..cb22cd5 100644
+--- a/libpon/objects.c
++++ b/libpon/objects.c
+@@ -60,6 +60,7 @@ static const struct nla_policy dev_policy[PON_A_DEV_MAX + 1] = {
+ 	[PON_A_DEV_ENABLE] = POLICY_U8,
+ 	[PON_A_DEV_DISABLED] = { .type = NLA_FLAG },
+ 	[PON_A_DEV_OMCC_READY] = POLICY_U8,
++	[PON_A_DEV_OFFLOAD_BLOCK] = POLICY_U8,
+ };
+ 
+ static const struct nla_policy tcont_policy[PON_A_TCONT_MAX + 1] = {
+@@ -326,6 +327,11 @@ int lp_dev_decode(struct nl_msg *msg, struct pon_dev_info *out)
+ 		if (nla_get_u8(tb[PON_A_DEV_OMCC_READY]))
+ 			out->has |= PON_DEV_F_OMCC_READY;
+ 	}
++	if (tb[PON_A_DEV_OFFLOAD_BLOCK]) {
++		out->has |= PON_DEV_F_OFFLOAD;
++		if (nla_get_u8(tb[PON_A_DEV_OFFLOAD_BLOCK]))
++			out->has |= PON_DEV_F_OFFLOAD_BLOCK;
++	}
+ 	if (tb[PON_A_DEV_SERIAL] &&
+ 	    nla_len(tb[PON_A_DEV_SERIAL]) == PON_SERIAL_LEN) {
+ 		memcpy(out->serial, nla_data(tb[PON_A_DEV_SERIAL]),
+@@ -855,6 +861,27 @@ int pon_dev_msk_set(struct pon *pon, uint32_t dev_id, const uint8_t *msk)
+ 	return run(pon, msg, NULL, NULL);
+ }
+ 
++/**
++ * pon_dev_offload_block_set - keep every flow of a PON device in software
++ * @pon: the client
++ * @dev_id: the device
++ * @on: true to set the block, false to end it
++ *
++ * Return: 0, or a negative errno; -EBUSY while another socket holds the
++ * block.
++ */
++int pon_dev_offload_block_set(struct pon *pon, uint32_t dev_id, bool on)
++{
++	struct nl_msg *msg = lp_msg_new(pon, PON_CMD_OFFLOAD_BLOCK_SET, 0);
++
++	if (!msg)
++		return -ENOMEM;
++	if (nla_put_u32(msg, PON_A_DEV_ID, dev_id) ||
++	    nla_put_u8(msg, PON_A_DEV_OFFLOAD_BLOCK, on))
++		return put_failed(pon, msg);
++	return run(pon, msg, NULL, NULL);
++}
++
+ /**
+  * bcast_key_send - send bcast-key-set with or without a key
+  * @pon: the client
+diff --git a/libpon/test/test_decode.c b/libpon/test/test_decode.c
+index 200a62c..a1c4f6c 100644
+--- a/libpon/test/test_decode.c
++++ b/libpon/test/test_decode.c
+@@ -79,6 +79,20 @@ static void decode_dev_test(void)
+ 	CHECK_EQ(lp_dev_decode(msg, &dev), 0);
+ 	CHECK_EQ(dev.has, PON_DEV_F_OMCC | PON_DEV_F_OMCC_READY);
+ 	nlmsg_free(msg);
++
++	msg = t_msg(PON_CMD_DEV_GET);
++	nla_put_u32(msg, PON_A_DEV_ID, 3);
++	nla_put_u8(msg, PON_A_DEV_OFFLOAD_BLOCK, 0);
++	CHECK_EQ(lp_dev_decode(msg, &dev), 0);
++	CHECK_EQ(dev.has, PON_DEV_F_OFFLOAD);
++	nlmsg_free(msg);
++
++	msg = t_msg(PON_CMD_DEV_GET);
++	nla_put_u32(msg, PON_A_DEV_ID, 3);
++	nla_put_u8(msg, PON_A_DEV_OFFLOAD_BLOCK, 1);
++	CHECK_EQ(lp_dev_decode(msg, &dev), 0);
++	CHECK_EQ(dev.has, PON_DEV_F_OFFLOAD | PON_DEV_F_OFFLOAD_BLOCK);
++	nlmsg_free(msg);
+ }
+ 
+ /**
+diff --git a/libpon/test/test_runner.c b/libpon/test/test_runner.c
+index 5116b1a..02c0d49 100644
+--- a/libpon/test/test_runner.c
++++ b/libpon/test/test_runner.c
+@@ -440,6 +440,27 @@ static void runner_keys_test(void)
+ 	CHECK_EQ(t_keys_freed, 0);
+ }
+ 
++static void runner_offload_block_test(void)
++{
++	struct nlattr *tb[PON_A_DEV_MAX + 1];
++	unsigned int on;
++
++	for (on = 0; on <= 1; on++) {
++		t_fake_ack(&fake, 0, NULL);
++		CHECK_EQ(pon_dev_offload_block_set(&pon, 3, on), 0);
++		CHECK_EQ(t_fake_request(&fake, tb, PON_A_DEV_MAX),
++			 PON_CMD_OFFLOAD_BLOCK_SET);
++		CHECK(tb[PON_A_DEV_ID] && nla_get_u32(tb[PON_A_DEV_ID]) == 3);
++		CHECK(tb[PON_A_DEV_OFFLOAD_BLOCK] &&
++		      nla_get_u8(tb[PON_A_DEV_OFFLOAD_BLOCK]) == on);
++	}
++
++	t_fake_ack(&fake, -EBUSY, "another socket blocks the offload");
++	CHECK_EQ(pon_dev_offload_block_set(&pon, 3, true), -EBUSY);
++	CHECK_STR(pon_error(&pon), "another socket blocks the offload");
++	t_fake_drain(&fake);
++}
++
+ /**
+  * runner_cap_ack_test - the client asks for capped acknowledgments
+  */
+@@ -606,6 +627,7 @@ int main(void)
+ 	runner_dev_set_password_test();
+ 	runner_dev_set_disabled_test();
+ 	runner_keys_test();
++	runner_offload_block_test();
+ 	runner_cap_ack_test();
+ 	runner_dump_test();
+ 	runner_dump_end_test();

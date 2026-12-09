@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 14:01:22 +0100
+Subject: [PATCH] libpon: decode the encryption state of a GEM port
+
+The kernel reports with the attribute encrypted whether the MAC decrypts
+the downstream payload of a GEM port. On G-PON the OLT sets the state, so
+the key ring does not tell it.
+
+Add the member encrypted to struct pon_gem. It reads -1 when the kernel
+does not report the state. pon_gem_new() does not send it.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ libpon/include/libpon/pon.h |  5 +++++
+ libpon/objects.c            | 16 ++++++++++++++--
+ libpon/test/test_decode.c   |  6 ++++++
+ 3 files changed, 25 insertions(+), 2 deletions(-)
+
+diff --git a/libpon/include/libpon/pon.h b/libpon/include/libpon/pon.h
+index 55a7418..f59d337 100644
+--- a/libpon/include/libpon/pon.h
++++ b/libpon/include/libpon/pon.h
+@@ -169,6 +169,10 @@ struct pon_tcont {
+  * @queue: the transmit queue within the T-CONT, or -1 for none
+  * @no_offload: 1 when no flow of the port may be offloaded, 0 when one
+  *		may, or -1 when the kernel did not say
++ * @encrypted: 1 while the MAC decrypts the downstream payload of the port,
++ *	       0 while it does not, or -1 when the kernel did not say. The OLT
++ *	       sets the state of a G-PON port, so @key_ring does not tell it.
++ *	       pon_gem_new() does not read it
+  *
+  * A negative member is left out of the request of pon_gem_new().
+  */
+@@ -180,6 +184,7 @@ struct pon_gem {
+ 	int key_ring;
+ 	int queue;
+ 	int no_offload;
++	int encrypted;
+ };
+ 
+ /**
+diff --git a/libpon/objects.c b/libpon/objects.c
+index d3db0dc..aa72166 100644
+--- a/libpon/objects.c
++++ b/libpon/objects.c
+@@ -75,6 +75,7 @@ static const struct nla_policy gem_policy[PON_A_GEM_MAX + 1] = {
+ 	[PON_A_GEM_KEY_RING] = POLICY_U32,
+ 	[PON_A_GEM_QUEUE] = POLICY_U32,
+ 	[PON_A_GEM_NO_OFFLOAD] = POLICY_U8,
++	[PON_A_GEM_ENCRYPTED] = POLICY_U8,
+ };
+ 
+ static const struct nla_policy gem_map_policy[PON_A_GEM_MAP_MAX + 1] = {
+@@ -221,6 +222,17 @@ static int attr_int(struct nlattr *attr)
+ 	return attr ? (int)nla_get_u32(attr) : -1;
+ }
+ 
++/**
++ * attr_int_u8 - the value of an optional u8 attribute
++ * @attr: the attribute, or NULL
++ *
++ * Return: the value, or -1 for an absent attribute.
++ */
++static int attr_int_u8(struct nlattr *attr)
++{
++	return attr ? nla_get_u8(attr) : -1;
++}
++
+ /**
+  * dev_match - whether an object of a dump is of the device asked for
+  * @dump: the dump
+@@ -359,8 +371,8 @@ int lp_gem_decode(struct nl_msg *msg, struct pon_gem *out)
+ 	out->tcont_index = attr_int(tb[PON_A_GEM_TCONT_INDEX]);
+ 	out->key_ring = attr_int(tb[PON_A_GEM_KEY_RING]);
+ 	out->queue = attr_int(tb[PON_A_GEM_QUEUE]);
+-	out->no_offload = tb[PON_A_GEM_NO_OFFLOAD] ?
+-			  nla_get_u8(tb[PON_A_GEM_NO_OFFLOAD]) : -1;
++	out->no_offload = attr_int_u8(tb[PON_A_GEM_NO_OFFLOAD]);
++	out->encrypted = attr_int_u8(tb[PON_A_GEM_ENCRYPTED]);
+ 	return 0;
+ }
+ 
+diff --git a/libpon/test/test_decode.c b/libpon/test/test_decode.c
+index 4f318da..44eff26 100644
+--- a/libpon/test/test_decode.c
++++ b/libpon/test/test_decode.c
+@@ -86,6 +86,12 @@ static void decode_gem_test(void)
+ 	CHECK_EQ(gem.key_ring, -1);
+ 	CHECK_EQ(gem.queue, -1);
+ 	CHECK_EQ(gem.no_offload, -1);
++	CHECK_EQ(gem.encrypted, -1);
++	nla_put_u8(msg, PON_A_GEM_NO_OFFLOAD, 0);
++	nla_put_u8(msg, PON_A_GEM_ENCRYPTED, 1);
++	CHECK_EQ(lp_gem_decode(msg, &gem), 0);
++	CHECK_EQ(gem.no_offload, 0);
++	CHECK_EQ(gem.encrypted, 1);
+ 	nlmsg_free(msg);
+ }
+ 

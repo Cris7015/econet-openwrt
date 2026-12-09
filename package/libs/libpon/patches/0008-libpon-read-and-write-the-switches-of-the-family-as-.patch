@@ -1,0 +1,373 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 08:25:04 +0100
+Subject: [PATCH] libpon: read and write the switches of the family as u32
+
+The kernel changed six attributes from u8 to u32: enable, omcc-ready and
+offload-block of a device, no-offload and encrypted of a GEM port, and
+upstream-fec. Take them as u32 in the policies, the decoders and the
+requests. The helpers for a u8 have no user any more.
+
+The structures and the symbols of the library stay the same, so its users
+need no new build. The library no longer works with a kernel that has the
+u8 attributes, and an older library does not work with the new kernel: each
+side refuses the length of the other.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ libpon/objects.c          | 60 +++++++++++----------------------------
+ libpon/test/test_decode.c | 59 +++++++++++++++++++++++++++++---------
+ libpon/test/test_runner.c | 38 +++++++++++++++++++++++--
+ 3 files changed, 97 insertions(+), 60 deletions(-)
+
+diff --git a/libpon/objects.c b/libpon/objects.c
+index cb22cd5..f22909e 100644
+--- a/libpon/objects.c
++++ b/libpon/objects.c
+@@ -42,7 +42,6 @@ struct one {
+ 	bool found;
+ };
+ 
+-#define POLICY_U8	{ .type = NLA_U8, .maxlen = sizeof(uint8_t) }
+ #define POLICY_U32	{ .type = NLA_U32, .maxlen = sizeof(uint32_t) }
+ #define POLICY_UINT	{ .type = NLA_U32, .maxlen = sizeof(uint64_t) }
+ 
+@@ -57,10 +56,10 @@ static const struct nla_policy dev_policy[PON_A_DEV_MAX + 1] = {
+ 	[PON_A_DEV_MAX_TCONTS] = POLICY_U32,
+ 	[PON_A_DEV_MAX_GEMS] = POLICY_U32,
+ 	[PON_A_DEV_RESPONSE_TIME] = POLICY_U32,
+-	[PON_A_DEV_ENABLE] = POLICY_U8,
++	[PON_A_DEV_ENABLE] = POLICY_U32,
+ 	[PON_A_DEV_DISABLED] = { .type = NLA_FLAG },
+-	[PON_A_DEV_OMCC_READY] = POLICY_U8,
+-	[PON_A_DEV_OFFLOAD_BLOCK] = POLICY_U8,
++	[PON_A_DEV_OMCC_READY] = POLICY_U32,
++	[PON_A_DEV_OFFLOAD_BLOCK] = POLICY_U32,
+ };
+ 
+ static const struct nla_policy tcont_policy[PON_A_TCONT_MAX + 1] = {
+@@ -76,8 +75,8 @@ static const struct nla_policy gem_policy[PON_A_GEM_MAX + 1] = {
+ 	[PON_A_GEM_TCONT_INDEX] = POLICY_U32,
+ 	[PON_A_GEM_KEY_RING] = POLICY_U32,
+ 	[PON_A_GEM_QUEUE] = POLICY_U32,
+-	[PON_A_GEM_NO_OFFLOAD] = POLICY_U8,
+-	[PON_A_GEM_ENCRYPTED] = POLICY_U8,
++	[PON_A_GEM_NO_OFFLOAD] = POLICY_U32,
++	[PON_A_GEM_ENCRYPTED] = POLICY_U32,
+ };
+ 
+ static const struct nla_policy gem_map_policy[PON_A_GEM_MAP_MAX + 1] = {
+@@ -117,7 +116,7 @@ static const struct nla_policy fec_policy[PON_A_FEC_MAX + 1] = {
+ 	[PON_A_FEC_CORRECTED_BYTES] = POLICY_UINT,
+ 	[PON_A_FEC_TOTAL_CODEWORDS] = POLICY_UINT,
+ 	[PON_A_FEC_SECONDS] = POLICY_UINT,
+-	[PON_A_FEC_UPSTREAM_FEC] = POLICY_U8,
++	[PON_A_FEC_UPSTREAM_FEC] = POLICY_U32,
+ };
+ 
+ static const struct nla_policy tc_stats_policy[PON_A_TC_STATS_MAX + 1] = {
+@@ -229,17 +228,6 @@ static int attr_int(struct nlattr *attr)
+ 	return attr ? (int)nla_get_u32(attr) : -1;
+ }
+ 
+-/**
+- * attr_int_u8 - the value of an optional u8 attribute
+- * @attr: the attribute, or NULL
+- *
+- * Return: the value, or -1 for an absent attribute.
+- */
+-static int attr_int_u8(struct nlattr *attr)
+-{
+-	return attr ? nla_get_u8(attr) : -1;
+-}
+-
+ /**
+  * dev_match - whether an object of a dump is of the device asked for
+  * @dump: the dump
+@@ -269,23 +257,6 @@ static void dev_u32(struct nlattr **tb, int type, uint32_t flag, uint32_t *has,
+ 	*has |= flag;
+ }
+ 
+-/**
+- * dev_u8 - read an optional u8 attribute and note that it was there
+- * @tb: the attributes
+- * @type: the attribute
+- * @flag: the flag that says the attribute was there
+- * @has: the flags, @flag added when the attribute is there
+- * @value: the value, written when the attribute is there
+- */
+-static void dev_u8(struct nlattr **tb, int type, uint32_t flag, uint32_t *has,
+-		   uint32_t *value)
+-{
+-	if (!tb[type])
+-		return;
+-	*value = nla_get_u8(tb[type]);
+-	*has |= flag;
+-}
+-
+ /**
+  * lp_dev_decode - decode a device reply or notification
+  * @msg: the message
+@@ -317,19 +288,20 @@ int lp_dev_decode(struct nl_msg *msg, struct pon_dev_info *out)
+ 		&out->ploam);
+ 	dev_u32(tb, PON_A_DEV_RESPONSE_TIME, PON_DEV_F_RESPONSE_TIME, &out->has,
+ 		&out->response_time);
+-	dev_u8(tb, PON_A_DEV_ENABLE, PON_DEV_F_ENABLE, &out->has, &out->enable);
++	dev_u32(tb, PON_A_DEV_ENABLE, PON_DEV_F_ENABLE, &out->has,
++		&out->enable);
+ 	if (tb[PON_A_DEV_DISABLED]) {
+ 		out->disabled = 1;
+ 		out->has |= PON_DEV_F_DISABLED;
+ 	}
+ 	if (tb[PON_A_DEV_OMCC_READY]) {
+ 		out->has |= PON_DEV_F_OMCC;
+-		if (nla_get_u8(tb[PON_A_DEV_OMCC_READY]))
++		if (nla_get_u32(tb[PON_A_DEV_OMCC_READY]))
+ 			out->has |= PON_DEV_F_OMCC_READY;
+ 	}
+ 	if (tb[PON_A_DEV_OFFLOAD_BLOCK]) {
+ 		out->has |= PON_DEV_F_OFFLOAD;
+-		if (nla_get_u8(tb[PON_A_DEV_OFFLOAD_BLOCK]))
++		if (nla_get_u32(tb[PON_A_DEV_OFFLOAD_BLOCK]))
+ 			out->has |= PON_DEV_F_OFFLOAD_BLOCK;
+ 	}
+ 	if (tb[PON_A_DEV_SERIAL] &&
+@@ -388,8 +360,8 @@ int lp_gem_decode(struct nl_msg *msg, struct pon_gem *out)
+ 	out->tcont_index = attr_int(tb[PON_A_GEM_TCONT_INDEX]);
+ 	out->key_ring = attr_int(tb[PON_A_GEM_KEY_RING]);
+ 	out->queue = attr_int(tb[PON_A_GEM_QUEUE]);
+-	out->no_offload = attr_int_u8(tb[PON_A_GEM_NO_OFFLOAD]);
+-	out->encrypted = attr_int_u8(tb[PON_A_GEM_ENCRYPTED]);
++	out->no_offload = attr_int(tb[PON_A_GEM_NO_OFFLOAD]);
++	out->encrypted = attr_int(tb[PON_A_GEM_ENCRYPTED]);
+ 	return 0;
+ }
+ 
+@@ -517,7 +489,7 @@ int lp_fec_decode(struct nl_msg *msg, struct pon_fec_stats *out)
+ 	out->corrected_bytes = attr_uint(tb[PON_A_FEC_CORRECTED_BYTES]);
+ 	out->total_codewords = attr_uint(tb[PON_A_FEC_TOTAL_CODEWORDS]);
+ 	out->seconds = attr_uint(tb[PON_A_FEC_SECONDS]);
+-	out->upstream_fec = attr_int_u8(tb[PON_A_FEC_UPSTREAM_FEC]);
++	out->upstream_fec = attr_int(tb[PON_A_FEC_UPSTREAM_FEC]);
+ 	return 0;
+ }
+ 
+@@ -830,7 +802,7 @@ int pon_dev_set(struct pon *pon, const struct pon_dev_config *cfg)
+ 	if (!err && (cfg->has & PON_DEV_F_DISABLED))
+ 		err = nla_put_flag(msg, PON_A_DEV_DISABLED);
+ 	if (!err && (cfg->has & PON_DEV_F_ENABLE))
+-		err = nla_put_u8(msg, PON_A_DEV_ENABLE, cfg->enable);
++		err = nla_put_u32(msg, PON_A_DEV_ENABLE, cfg->enable);
+ 	if (err)
+ 		return put_failed(pon, msg);
+ 	return run(pon, msg, NULL, NULL);
+@@ -877,7 +849,7 @@ int pon_dev_offload_block_set(struct pon *pon, uint32_t dev_id, bool on)
+ 	if (!msg)
+ 		return -ENOMEM;
+ 	if (nla_put_u32(msg, PON_A_DEV_ID, dev_id) ||
+-	    nla_put_u8(msg, PON_A_DEV_OFFLOAD_BLOCK, on))
++	    nla_put_u32(msg, PON_A_DEV_OFFLOAD_BLOCK, on))
+ 		return put_failed(pon, msg);
+ 	return run(pon, msg, NULL, NULL);
+ }
+@@ -1082,7 +1054,7 @@ int pon_gem_new(struct pon *pon, const struct pon_gem *gem)
+ 	if (!err && gem->queue >= 0)
+ 		err = nla_put_u32(msg, PON_A_GEM_QUEUE, gem->queue);
+ 	if (!err && gem->no_offload >= 0)
+-		err = nla_put_u8(msg, PON_A_GEM_NO_OFFLOAD, gem->no_offload);
++		err = nla_put_u32(msg, PON_A_GEM_NO_OFFLOAD, gem->no_offload);
+ 	if (err)
+ 		return put_failed(pon, msg);
+ 	return run(pon, msg, NULL, NULL);
+diff --git a/libpon/test/test_decode.c b/libpon/test/test_decode.c
+index a1c4f6c..8bce51d 100644
+--- a/libpon/test/test_decode.c
++++ b/libpon/test/test_decode.c
+@@ -41,7 +41,7 @@ static void decode_dev_test(void)
+ 
+ 	nla_put_u32(msg, PON_A_DEV_ID, 3);
+ 	nla_put_u32(msg, PON_A_DEV_PLOAM_STATE, PON_PLOAM_STATE_O5);
+-	nla_put_u8(msg, PON_A_DEV_ENABLE, 1);
++	nla_put_u32(msg, PON_A_DEV_ENABLE, 1);
+ 	nla_put(msg, PON_A_DEV_SERIAL, PON_SERIAL_LEN, serial);
+ 	CHECK_EQ(lp_dev_decode(msg, &dev), 0);
+ 	CHECK_EQ(dev.dev_id, 3);
+@@ -68,28 +68,28 @@ static void decode_dev_test(void)
+ 
+ 	msg = t_msg(PON_CMD_DEV_GET);
+ 	nla_put_u32(msg, PON_A_DEV_ID, 3);
+-	nla_put_u8(msg, PON_A_DEV_OMCC_READY, 0);
++	nla_put_u32(msg, PON_A_DEV_OMCC_READY, 0);
+ 	CHECK_EQ(lp_dev_decode(msg, &dev), 0);
+ 	CHECK_EQ(dev.has, PON_DEV_F_OMCC);
+ 	nlmsg_free(msg);
+ 
+ 	msg = t_msg(PON_CMD_DEV_GET);
+ 	nla_put_u32(msg, PON_A_DEV_ID, 3);
+-	nla_put_u8(msg, PON_A_DEV_OMCC_READY, 1);
++	nla_put_u32(msg, PON_A_DEV_OMCC_READY, 1);
+ 	CHECK_EQ(lp_dev_decode(msg, &dev), 0);
+ 	CHECK_EQ(dev.has, PON_DEV_F_OMCC | PON_DEV_F_OMCC_READY);
+ 	nlmsg_free(msg);
+ 
+ 	msg = t_msg(PON_CMD_DEV_GET);
+ 	nla_put_u32(msg, PON_A_DEV_ID, 3);
+-	nla_put_u8(msg, PON_A_DEV_OFFLOAD_BLOCK, 0);
++	nla_put_u32(msg, PON_A_DEV_OFFLOAD_BLOCK, 0);
+ 	CHECK_EQ(lp_dev_decode(msg, &dev), 0);
+ 	CHECK_EQ(dev.has, PON_DEV_F_OFFLOAD);
+ 	nlmsg_free(msg);
+ 
+ 	msg = t_msg(PON_CMD_DEV_GET);
+ 	nla_put_u32(msg, PON_A_DEV_ID, 3);
+-	nla_put_u8(msg, PON_A_DEV_OFFLOAD_BLOCK, 1);
++	nla_put_u32(msg, PON_A_DEV_OFFLOAD_BLOCK, 1);
+ 	CHECK_EQ(lp_dev_decode(msg, &dev), 0);
+ 	CHECK_EQ(dev.has, PON_DEV_F_OFFLOAD | PON_DEV_F_OFFLOAD_BLOCK);
+ 	nlmsg_free(msg);
+@@ -115,8 +115,8 @@ static void decode_gem_test(void)
+ 	CHECK_EQ(gem.queue, -1);
+ 	CHECK_EQ(gem.no_offload, -1);
+ 	CHECK_EQ(gem.encrypted, -1);
+-	nla_put_u8(msg, PON_A_GEM_NO_OFFLOAD, 0);
+-	nla_put_u8(msg, PON_A_GEM_ENCRYPTED, 1);
++	nla_put_u32(msg, PON_A_GEM_NO_OFFLOAD, 0);
++	nla_put_u32(msg, PON_A_GEM_ENCRYPTED, 1);
+ 	CHECK_EQ(lp_gem_decode(msg, &gem), 0);
+ 	CHECK_EQ(gem.no_offload, 0);
+ 	CHECK_EQ(gem.encrypted, 1);
+@@ -212,7 +212,7 @@ static void decode_fec_test(void)
+ 	CHECK_EQ(fec.dev_id, 2);
+ 	CHECK_EQ(fec.seconds, 6);
+ 	CHECK_EQ(fec.upstream_fec, -1);
+-	nla_put_u8(msg, PON_A_FEC_UPSTREAM_FEC, 1);
++	nla_put_u32(msg, PON_A_FEC_UPSTREAM_FEC, 1);
+ 	CHECK_EQ(lp_fec_decode(msg, &fec), 0);
+ 	CHECK_EQ(fec.upstream_fec, 1);
+ 	nlmsg_free(msg);
+@@ -305,12 +305,6 @@ static void decode_size_test(void)
+ 	CHECK_EQ(lp_dev_decode(msg, &dev), -1);
+ 	nlmsg_free(msg);
+ 
+-	msg = t_msg(PON_CMD_DEV_GET);
+-	nla_put_u32(msg, PON_A_DEV_ID, 3);
+-	nla_put_u32(msg, PON_A_DEV_ENABLE, 1);
+-	CHECK_EQ(lp_dev_decode(msg, &dev), -1);
+-	nlmsg_free(msg);
+-
+ 	msg = t_msg(PON_CMD_DEV_GET);
+ 	nla_put_u32(msg, PON_A_DEV_ID, 3);
+ 	nla_put(msg, PON_A_DEV_MODE, sizeof(wide), &wide);
+@@ -336,6 +330,42 @@ static void decode_size_test(void)
+ 	nlmsg_free(msg);
+ }
+ 
++static void decode_one_byte_test(void)
++{
++	static const int dev_types[] = {
++		PON_A_DEV_ENABLE, PON_A_DEV_OMCC_READY, PON_A_DEV_OFFLOAD_BLOCK,
++	};
++	static const int gem_types[] = {
++		PON_A_GEM_NO_OFFLOAD, PON_A_GEM_ENCRYPTED,
++	};
++	struct pon_fec_stats fec;
++	struct pon_dev_info dev;
++	struct pon_gem gem;
++	struct nl_msg *msg;
++	size_t i;
++
++	for (i = 0; i < sizeof(dev_types) / sizeof(dev_types[0]); i++) {
++		msg = t_msg(PON_CMD_DEV_GET);
++		nla_put_u32(msg, PON_A_DEV_ID, 3);
++		nla_put_u8(msg, dev_types[i], 1);
++		CHECK_EQ(lp_dev_decode(msg, &dev), -1);
++		nlmsg_free(msg);
++	}
++	for (i = 0; i < sizeof(gem_types) / sizeof(gem_types[0]); i++) {
++		msg = t_msg(PON_CMD_GEM_GET);
++		nla_put_u32(msg, PON_A_GEM_DEV_ID, 3);
++		nla_put_u32(msg, PON_A_GEM_ID, 1100);
++		nla_put_u8(msg, gem_types[i], 1);
++		CHECK_EQ(lp_gem_decode(msg, &gem), -1);
++		nlmsg_free(msg);
++	}
++	msg = t_msg(PON_CMD_FEC_GET);
++	nla_put_u32(msg, PON_A_FEC_DEV_ID, 3);
++	nla_put_u8(msg, PON_A_FEC_UPSTREAM_FEC, 1);
++	CHECK_EQ(lp_fec_decode(msg, &fec), -1);
++	nlmsg_free(msg);
++}
++
+ /**
+  * main - run the cases of the decoders
+  *
+@@ -351,5 +381,6 @@ int main(void)
+ 	decode_tc_stats_test();
+ 	decode_omci_stats_test();
+ 	decode_size_test();
++	decode_one_byte_test();
+ 	return t_report("test-decode");
+ }
+diff --git a/libpon/test/test_runner.c b/libpon/test/test_runner.c
+index 02c0d49..0de4254 100644
+--- a/libpon/test/test_runner.c
++++ b/libpon/test/test_runner.c
+@@ -394,6 +394,40 @@ static void runner_dev_set_disabled_test(void)
+ 	CHECK_EQ(t_fake_drain(&fake), 1);
+ }
+ 
++static bool t_attr_is_u32(struct nlattr *attr, uint32_t value)
++{
++	return attr && nla_len(attr) == sizeof(value) &&
++	       nla_get_u32(attr) == value;
++}
++
++static void runner_u32_test(void)
++{
++	struct pon_dev_config cfg = {
++		.has = PON_DEV_F_ENABLE,
++		.enable = 1,
++	};
++	struct pon_gem gem = {
++		.id = 1100,
++		.dir = PON_GEM_DIR_DOWNSTREAM,
++		.tcont_index = -1,
++		.key_ring = -1,
++		.queue = -1,
++		.no_offload = 1,
++	};
++	struct nlattr *dev_tb[PON_A_DEV_MAX + 1];
++	struct nlattr *gem_tb[PON_A_GEM_MAX + 1];
++
++	t_fake_ack(&fake, 0, NULL);
++	CHECK_EQ(pon_dev_set(&pon, &cfg), 0);
++	CHECK_EQ(t_fake_request(&fake, dev_tb, PON_A_DEV_MAX), PON_CMD_DEV_SET);
++	CHECK(t_attr_is_u32(dev_tb[PON_A_DEV_ENABLE], 1));
++
++	t_fake_ack(&fake, 0, NULL);
++	CHECK_EQ(pon_gem_new(&pon, &gem), 0);
++	CHECK_EQ(t_fake_request(&fake, gem_tb, PON_A_GEM_MAX), PON_CMD_GEM_NEW);
++	CHECK(t_attr_is_u32(gem_tb[PON_A_GEM_NO_OFFLOAD], 1));
++}
++
+ /**
+  * runner_keys_test - the key calls send their command with the key
+  *
+@@ -451,8 +485,7 @@ static void runner_offload_block_test(void)
+ 		CHECK_EQ(t_fake_request(&fake, tb, PON_A_DEV_MAX),
+ 			 PON_CMD_OFFLOAD_BLOCK_SET);
+ 		CHECK(tb[PON_A_DEV_ID] && nla_get_u32(tb[PON_A_DEV_ID]) == 3);
+-		CHECK(tb[PON_A_DEV_OFFLOAD_BLOCK] &&
+-		      nla_get_u8(tb[PON_A_DEV_OFFLOAD_BLOCK]) == on);
++		CHECK(t_attr_is_u32(tb[PON_A_DEV_OFFLOAD_BLOCK], on));
+ 	}
+ 
+ 	t_fake_ack(&fake, -EBUSY, "another socket blocks the offload");
+@@ -626,6 +659,7 @@ int main(void)
+ 	runner_dev_set_length_test();
+ 	runner_dev_set_password_test();
+ 	runner_dev_set_disabled_test();
++	runner_u32_test();
+ 	runner_keys_test();
+ 	runner_offload_block_test();
+ 	runner_cap_ack_test();

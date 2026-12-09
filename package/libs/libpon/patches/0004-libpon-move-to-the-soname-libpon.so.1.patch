@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 14:09:40 +0100
+Subject: [PATCH] libpon: move to the soname libpon.so.1
+
+struct pon_gem, struct pon_fec_stats and struct pon_tc_stats grow. A program
+that was built against the old header passes smaller buffers, and the library
+writes past their end. Give the library a new soname, so the loader refuses
+such a program instead.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ libpon/CMakeLists.txt | 2 +-
+ libpon/libpon.map     | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/libpon/CMakeLists.txt b/libpon/CMakeLists.txt
+index 5bea8a4..366b0ec 100644
+--- a/libpon/CMakeLists.txt
++++ b/libpon/CMakeLists.txt
+@@ -30,7 +30,7 @@ set(LIBPON_SOURCES nl.c genl.c objects.c omci.c link.c names.c)
+ 
+ add_library(pon SHARED ${LIBPON_SOURCES})
+ target_link_libraries(pon ${NL_LIBRARY})
+-set_target_properties(pon PROPERTIES VERSION 0.1 SOVERSION 0
++set_target_properties(pon PROPERTIES VERSION 1.0 SOVERSION 1
+ 	LINK_FLAGS "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/libpon.map")
+ 
+ install(TARGETS pon LIBRARY DESTINATION lib)
+diff --git a/libpon/libpon.map b/libpon/libpon.map
+index 17b9245..c75fa26 100644
+--- a/libpon/libpon.map
++++ b/libpon/libpon.map
+@@ -1,7 +1,7 @@
+ /* SPDX-License-Identifier: LGPL-2.1-only */
+ /* Copyright (C) 2026 John Crispin <john@phrozen.org> */
+ 
+-LIBPON_0.1 {
++LIBPON_1.0 {
+ 	global:
+ 		pon_*;
+ 	local:
