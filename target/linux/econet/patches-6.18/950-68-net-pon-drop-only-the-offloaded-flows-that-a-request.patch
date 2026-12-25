@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 09:49:50 +0100
+Subject: [PATCH] net: pon: drop only the offloaded flows that a request can
+ change
+
+tcont-set drops every offloaded flow, also when the T-CONT is new or keeps
+its alloc-id. No GEM port rides a new T-CONT, because gem-new demands the
+T-CONT first and tcont-del refuses one that a GEM port names. A bound flow
+depends on its T-CONT through the transmit channel only, which follows the
+alloc-id. Drop the flows only when the alloc-id changes.
+
+A mapper rule concerns one GEM port: a P-bit has at most one rule, and
+another GEM port needs a delete first. Pass this GEM port instead of
+PON_GEM_ANY, so that the upstream flows of the other GEM ports stay. The
+flows that arrive from the PON name no GEM port, and a driver drops them in
+each call. That covers the downstream frames of the GEM port, which can now
+reach another network device, and a GEM port that refuses to be offloaded.
+State both in pon.rst.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/networking/pon.rst |  7 ++++
+ net/pon/pon_nl.c                 |  7 ++--
+ net/pon/tests/nl.c               | 58 ++++++++++++++++++++++++++++++--
+ 3 files changed, 66 insertions(+), 6 deletions(-)
+
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -443,6 +443,13 @@ driver binds the flow. The driver closes
+ - When it inserts the flow, it compares the generation under the lock of the
+   flow table. If the generation changed, it refuses the flow.
+ 
++The core calls ``flow_flush`` when an answer of these two functions can have
++changed for a bound flow, when a mapper rule changes the network device that a
++GEM port delivers to, or when no request would remove the flows any more. A
++``tcont-set`` that changes nothing drops no flow. A flow that arrives from the
++PON names no GEM port, so the driver drops it in each call, also in one for a
++single GEM port.
++
+ The two functions take the instance lock and may sleep. The core calls
+ ``flow_flush`` with that lock held, so the driver does not call them with the
+ lock of the flow table held.
+--- a/net/pon/pon_nl.c
++++ b/net/pon/pon_nl.c
+@@ -1202,7 +1202,8 @@ int pon_nl_tcont_set_doit(struct sk_buff
+ 			goto err_restore_tcont;
+ 	}
+ 
+-	pon_conduit_flow_flush(pdev, PON_GEM_ANY);
++	if (changed)
++		pon_conduit_flow_flush(pdev, PON_GEM_ANY);
+ 
+ 	tcont->cfg = cfg;
+ 	if (is_new) {
+@@ -1870,7 +1871,7 @@ int pon_nl_gem_map_new_doit(struct sk_bu
+ 
+ 	map->cfg = cfg;
+ 	WRITE_ONCE(table->gem[cfg.pbit], cfg.gem_id);
+-	pon_conduit_flow_flush(pdev, PON_GEM_ANY);
++	pon_conduit_flow_flush(pdev, cfg.gem_id);
+ 
+ 	list_add_tail(&map->list, &pdev->gem_maps);
+ 	pon_nl_obj_gen_inc();
+@@ -1912,7 +1913,7 @@ int pon_nl_gem_map_del_doit(struct sk_bu
+ 	}
+ 
+ 	WRITE_ONCE(table->gem[cfg.pbit], 0);
+-	pon_conduit_flow_flush(pdev, PON_GEM_ANY);
++	pon_conduit_flow_flush(pdev, cfg.gem_id);
+ 	pon_nl_notify_gem_map(pdev, map, PON_CMD_GEM_MAP_DEL_NTF);
+ 	list_del(&map->list);
+ 	pon_map_gem_release(pdev, map->cfg.gem_id);
+--- a/net/pon/tests/nl.c
++++ b/net/pon/tests/nl.c
+@@ -838,6 +838,52 @@ static void pon_nl_tcont_set_same_test(s
+ 	KUNIT_EXPECT_EQ(test, t_dump(ctx, PON_CMD_TCONT_GET, NULL, NULL), 1);
+ }
+ 
++static void pon_nl_tcont_set_new_flush_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	KUNIT_ASSERT_EQ(test, pon_test_conduit_register(test), 0);
++
++	KUNIT_ASSERT_EQ(test, t_tcont_set(ctx, T_TCONT_INDEX, T_TCONT_ALLOC_ID),
++			0);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, 0);
++}
++
++static void t_flush_gem_new(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	KUNIT_ASSERT_EQ(test, pon_test_conduit_register(test), 0);
++	KUNIT_ASSERT_EQ(test, t_tcont_set(ctx, T_TCONT_INDEX, T_TCONT_ALLOC_ID),
++			0);
++	KUNIT_ASSERT_EQ(test, t_gem_new(ctx, T_GEM_ID, T_TCONT_INDEX), 0);
++	ctx->conduit_flushes = 0;
++}
++
++static void pon_nl_tcont_set_same_flush_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	t_flush_gem_new(test);
++
++	KUNIT_EXPECT_EQ(test, t_tcont_set(ctx, T_TCONT_INDEX, T_TCONT_ALLOC_ID),
++			0);
++	KUNIT_EXPECT_EQ(test, ctx->tcont_sets, 2);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, 0);
++}
++
++static void pon_nl_tcont_set_changed_flush_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	t_flush_gem_new(test);
++
++	KUNIT_EXPECT_EQ(test, t_tcont_set(ctx, T_TCONT_INDEX, T_OTHER_ALLOC_ID),
++			0);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, 1);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flush_gem, PON_GEM_ANY);
++}
++
+ static void pon_nl_tcont_set_rebind_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -1422,7 +1468,7 @@ static void pon_nl_gem_map_flush_test(st
+ 	KUNIT_ASSERT_EQ(test, t_map_main(ctx, PON_CMD_GEM_MAP_NEW, T_GEM_ID,
+ 					 T_PBIT), 0);
+ 	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, 1);
+-	KUNIT_EXPECT_EQ(test, ctx->conduit_flush_gem, PON_GEM_ANY);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flush_gem, T_GEM_ID);
+ 
+ 	KUNIT_ASSERT_EQ(test, t_map_main(ctx, PON_CMD_GEM_MAP_NEW, T_GEM_ID,
+ 					 T_PBIT), 0);
+@@ -1430,8 +1476,11 @@ static void pon_nl_gem_map_flush_test(st
+ 
+ 	KUNIT_ASSERT_EQ(test, t_map_main(ctx, PON_CMD_GEM_MAP_DEL, T_GEM_ID,
+ 					 T_PBIT), 0);
+-	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, 2);
+-	KUNIT_EXPECT_EQ(test, ctx->conduit_flush_gem, PON_GEM_ANY);
++	ctx->conduit_flush_gem = PON_GEM_ANY;
++	KUNIT_ASSERT_EQ(test, t_map_main(ctx, PON_CMD_GEM_MAP_NEW,
++					 T_GEM_ID + 1, T_PBIT + 1), 0);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, 3);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flush_gem, T_GEM_ID + 1);
+ }
+ 
+ static void pon_nl_gem_map_mapper_test(struct kunit *test)
+@@ -3825,6 +3874,9 @@ static struct kunit_case pon_nl_test_cas
+ 	KUNIT_CASE(pon_nl_tcont_set_alloc_taken_test),
+ 	KUNIT_CASE(pon_nl_tcont_set_fail_test),
+ 	KUNIT_CASE(pon_nl_tcont_set_same_test),
++	KUNIT_CASE(pon_nl_tcont_set_new_flush_test),
++	KUNIT_CASE(pon_nl_tcont_set_same_flush_test),
++	KUNIT_CASE(pon_nl_tcont_set_changed_flush_test),
+ 	KUNIT_CASE(pon_nl_tcont_set_rebind_test),
+ 	KUNIT_CASE(pon_nl_tcont_set_rebind_restore_test),
+ 	KUNIT_CASE(pon_nl_tcont_set_ets_test),

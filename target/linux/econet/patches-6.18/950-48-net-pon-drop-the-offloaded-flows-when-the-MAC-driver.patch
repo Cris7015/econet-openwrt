@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Fri, 25 Dec 2026 18:13:37 +0100
+Subject: [PATCH] net: pon: drop the offloaded flows when the MAC driver
+ unregisters
+
+pon_dev_unregister() stops the link, which queues the flush of the
+offloaded flows. It detaches the conduit before it drains the work, so the
+flush can run without a conduit and the entries stay in its engine.
+
+Drop the flows in the first locked section, once the device is marked as
+going away. pon_netdev_info_get() refuses from then on, so no new flow
+leaves by the device.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ net/pon/pon_conduit.c    |  4 ++--
+ net/pon/pon_main.c       |  9 +++++----
+ net/pon/tests/conduit.c  | 13 +++++++++++++
+ net/pon/tests/fixture.c  |  1 +
+ net/pon/tests/pon_test.h |  1 +
+ 5 files changed, 22 insertions(+), 6 deletions(-)
+
+--- a/net/pon/pon_conduit.c
++++ b/net/pon/pon_conduit.c
+@@ -683,8 +683,8 @@ EXPORT_SYMBOL_IF_KUNIT(pon_flow_block_se
+  * Nothing the conduit's engine holds about a GEM port outlives the GEM port
+  * itself, so the core tells it when one goes, when the rules that select one
+  * change, when a GEM port that refuses offload appears, before a transmit
+- * channel closes, when an alloc-id is released and when the activation state
+- * changes.
++ * channel closes, when an alloc-id is released, when the activation state
++ * changes and when the MAC driver unregisters.
+  *
+  * Context: Called with @pdev->lock held.
+  */
+--- a/net/pon/pon_main.c
++++ b/net/pon/pon_main.c
+@@ -330,10 +330,10 @@ EXPORT_SYMBOL_GPL(pon_dev_put);
+  * @pdev:	PON device structure
+  *
+  * Stops the upstream link through the driver's enable callback when it is
+- * enabled, then withdraws the device. It takes the schedulers of the T-CONTs
+- * off the conduit's channels while the conduit is still paired. Once this
+- * returns no netlink request, no work item and no network device of the core
+- * reaches the driver.
++ * enabled, then withdraws the device. It drops the offloaded flows and takes
++ * the schedulers of the T-CONTs off the conduit's channels while the conduit
++ * is still paired. Once this returns no netlink request, no work item and no
++ * network device of the core reaches the driver.
+  *
+  * The device itself stays until the driver calls pon_dev_put(). What a
+  * driver still reports to it in between, from an interrupt or from the data
+@@ -364,6 +364,7 @@ void pon_dev_unregister(struct pon_dev *
+ 	pon_nl_notify_dev(pdev, PON_CMD_DEV_DEL_NTF);
+ 
+ 	WRITE_ONCE(pdev->going_away, true);
++	pon_conduit_flow_flush(pdev, PON_GEM_ANY);
+ 	pon_delayed_work_cancel(pdev, &pdev->fec_work);
+ 	pon_delayed_work_cancel(pdev, &pdev->hold_work);
+ 	mutex_unlock(&pdev->lock);
+--- a/net/pon/tests/conduit.c
++++ b/net/pon/tests/conduit.c
+@@ -1664,6 +1664,18 @@ static void pon_flush_channel_close_test
+ 	KUNIT_EXPECT_EQ(test, ctx->conduit_flush_gem, PON_GEM_ANY);
+ }
+ 
++static void pon_flush_unregister_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++
++	KUNIT_ASSERT_EQ(test, pon_test_conduit_register(test), 0);
++
++	pon_test_unregister(ctx);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, 1);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flush_gem, PON_GEM_ANY);
++	KUNIT_EXPECT_TRUE(test, ctx->conduit_flush_going_away);
++}
++
+ static void pon_flush_mapper_dellink_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -2294,6 +2306,7 @@ static struct kunit_case pon_conduit_tes
+ 	KUNIT_CASE(pon_conduit_channel_set_test),
+ 	KUNIT_CASE(pon_conduit_channel_set_no_op_test),
+ 	KUNIT_CASE(pon_flush_channel_close_test),
++	KUNIT_CASE(pon_flush_unregister_test),
+ 	KUNIT_CASE(pon_flush_mapper_dellink_test),
+ 	KUNIT_CASE(pon_flush_edge_test),
+ 	KUNIT_CASE(pon_flush_dealloc_test),
+--- a/net/pon/tests/fixture.c
++++ b/net/pon/tests/fixture.c
+@@ -488,6 +488,7 @@ static void pon_test_conduit_flow_flush(
+ 
+ 	ctx->conduit_flushes++;
+ 	ctx->conduit_flush_gem = gem;
++	ctx->conduit_flush_going_away = READ_ONCE(ctx->pdev->going_away);
+ }
+ 
+ static int pon_test_conduit_channel_set(struct net_device *conduit,
+--- a/net/pon/tests/pon_test.h
++++ b/net/pon/tests/pon_test.h
+@@ -130,6 +130,7 @@ struct pon_test_ctx {
+ 	int conduit_flow_setup_err;
+ 	unsigned int conduit_flushes;
+ 	u16 conduit_flush_gem;
++	bool conduit_flush_going_away;
+ 	unsigned int conduit_channel_sets;
+ 	unsigned int conduit_channel_set;
+ 	unsigned int conduit_channel_flushes;

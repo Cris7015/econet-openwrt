@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 08:08:05 +0100
+Subject: [PATCH] net: pon: drop the offloaded flows at the last unbind of a
+ flow block
+
+A flow table that goes away unbinds its flow blocks before it frees its
+flows. The requests that remove the flows then find no callback, so the
+engine of the conduit keeps the entries. The table is deleted on each
+reload of the firewall, and an entry that stays bound follows neither a new
+rule nor a new address.
+
+A driver that drops its flows when the block of its own network device goes
+does not cover this. The devices of a table unbind one after the other. The
+work that adds a flow can run between two unbinds and bind it again through
+the callback of the core.
+
+Drop the flows at the last unbind of each block. The caller holds the lock
+of the flow table for writing and the callback has left the list, so no
+request comes after the flush. The instance lock nests inside that lock
+already, when a driver resolves a flow. The block holds a reference on the
+instance until the caller frees the callback.
+
+The flush covers every GEM port, because a block does not know its flows. A
+flow that another flow table still holds goes too. That table offers it
+again while its frames arrive.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ include/net/pon/types.h |  4 +++-
+ net/pon/pon_conduit.c   | 19 +++++++++++++------
+ net/pon/tests/conduit.c | 27 +++++++++++++++++++++++++++
+ 3 files changed, 43 insertions(+), 7 deletions(-)
+
+--- a/include/net/pon/types.h
++++ b/include/net/pon/types.h
+@@ -549,7 +549,9 @@ struct pon_conduit_ops {
+ 	 *		that goes, a mapper rule that changes, a transmit
+ 	 *		channel that closes and a link that returns with its
+ 	 *		T-CONTs bound to other channels all leave bound flows
+-	 *		naming something the ONU no longer means. Called with
++	 *		naming something the ONU no longer means. The last
++	 *		unbind of a flow block leaves flows that no request
++	 *		removes any more. Called with
+ 	 *		the instance lock held, so it must not take a lock that
+ 	 *		its driver holds around a call of
+ 	 *		pon_netdev_info_get(), which takes the instance lock.
+--- a/net/pon/pon_conduit.c
++++ b/net/pon/pon_conduit.c
+@@ -624,8 +624,9 @@ static void pon_flow_block_release(void
+  * callback of the core, never one of the conduit's driver. The callback
+  * hands each flow to the conduit the instance has at that moment. A conduit
+  * can go while a flow table is bound, so nothing of its driver may stay
+- * behind in the block.
++ * behind in the block. The last unbind drops the offloaded flows.
+  *
++ * Context: Process context. Takes @pdev->lock at the last unbind.
+  * Return: 0, -EOPNOTSUPP for a binder other than clsact ingress, -ENOENT
+  * for an unbind of a block that was not bound, or a negative errno.
+  */
+@@ -664,10 +665,15 @@ int pon_flow_block_setup(struct pon_dev
+ 		if (!block_cb)
+ 			return -ENOENT;
+ 
+-		if (!flow_block_cb_decref(block_cb)) {
+-			flow_block_cb_remove(block_cb, offload);
+-			list_del(&block_cb->driver_list);
+-		}
++		if (flow_block_cb_decref(block_cb))
++			return 0;
++
++		flow_block_cb_remove(block_cb, offload);
++		list_del(&block_cb->driver_list);
++
++		mutex_lock(&pdev->lock);
++		pon_conduit_flow_flush(pdev, PON_GEM_ANY);
++		mutex_unlock(&pdev->lock);
+ 		return 0;
+ 	default:
+ 		return -EOPNOTSUPP;
+@@ -684,7 +690,8 @@ EXPORT_SYMBOL_IF_KUNIT(pon_flow_block_se
+  * itself, so the core tells it when one goes, when the rules that select one
+  * change, when a GEM port that refuses offload appears, before a transmit
+  * channel closes, when an alloc-id is released, when the activation state
+- * changes and when the MAC driver unregisters.
++ * changes and when the MAC driver unregisters. The last unbind of a flow
++ * block drops them too, because nothing removes them one by one after it.
+  *
+  * Context: Called with @pdev->lock held.
+  */
+--- a/net/pon/tests/conduit.c
++++ b/net/pon/tests/conduit.c
+@@ -1651,6 +1651,32 @@ static void pon_conduit_channel_set_test
+ 	KUNIT_EXPECT_FALSE(test, ctx->conduit_channel_on);
+ }
+ 
++static void pon_flush_block_unbind_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct flow_block block, other;
++
++	KUNIT_ASSERT_EQ(test, pon_test_conduit_register(test), 0);
++	flow_block_init(&block);
++	flow_block_init(&other);
++
++	t_flow_block_bind(test, &block);
++	t_flow_block_bind(test, &block);
++	t_flow_block_bind(test, &other);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, 0);
++
++	t_flow_block_unbind(test, &block);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, 0);
++
++	t_flow_block_unbind(test, &block);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, 1);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flush_gem, PON_GEM_ANY);
++
++	t_flow_block_unbind(test, &other);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, 2);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flush_gem, PON_GEM_ANY);
++}
++
+ static void pon_flush_channel_close_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -2482,6 +2508,7 @@ static struct kunit_case pon_conduit_tes
+ 	KUNIT_CASE(pon_flush_forward_test),
+ 	KUNIT_CASE(pon_conduit_channel_set_test),
+ 	KUNIT_CASE(pon_conduit_channel_set_no_op_test),
++	KUNIT_CASE(pon_flush_block_unbind_test),
+ 	KUNIT_CASE(pon_flush_channel_close_test),
+ 	KUNIT_CASE(pon_flush_unregister_test),
+ 	KUNIT_CASE(pon_flush_mapper_dellink_test),

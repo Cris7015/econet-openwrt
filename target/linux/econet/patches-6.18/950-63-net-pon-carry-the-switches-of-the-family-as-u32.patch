@@ -1,0 +1,585 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 08:24:39 +0100
+Subject: [PATCH] net: pon: carry the switches of the family as u32
+
+Six attributes of the pon family are u8: enable, omcc-ready and
+offload-block of a device, no-offload and encrypted of a GEM port, and
+upstream-fec of the FEC counters. The netlink documentation asks for types
+of 32 bits or more ("Fix-width integer types" in
+Documentation/userspace-api/netlink/specs.rst), because the padding of an
+attribute takes the same space on the wire. The type of an attribute can
+not change after a release, so change the six now. All other small numbers
+of the family are u32 already.
+
+The policy limits stay: enable, offload-block and no-offload take 0 and 1.
+The other three are in replies only.
+
+A request with a one byte value is refused with -EINVAL. Userspace that was
+built for u8 must change together with the kernel.
+
+Limit the ifindex of gem-map-new and gem-map-del to S32_MAX in the same
+step. An ifindex is an int, so a larger value never named a device. Such a
+request now fails with -ERANGE in place of -ENODEV.
+
+The KUnit helper that reads a u32 checks the length of the attribute, so a
+reply with a one byte value fails a test on a little endian machine too.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/netlink/specs/pon.yaml |  13 ++--
+ net/pon/pon-nl-gen.c                 |  15 ++--
+ net/pon/pon_nl.c                     |  20 ++---
+ net/pon/tests/nl.c                   | 112 ++++++++++++++++-----------
+ net/pon/tests/pcs.c                  |   4 +-
+ 5 files changed, 97 insertions(+), 67 deletions(-)
+
+--- a/Documentation/netlink/specs/pon.yaml
++++ b/Documentation/netlink/specs/pon.yaml
+@@ -265,7 +265,7 @@ attribute-sets:
+         doc: |
+           1 starts the ONU upstream link, 0 stops it. In a reply, whether the
+           link was last started.
+-        type: u8
++        type: u32
+         checks:
+           max: 1
+       -
+@@ -327,7 +327,7 @@ attribute-sets:
+           ONU in O5. The omcc-up and omcc-down events report a change.
+           Absent when the driver of a device in the gpon mode does not
+           report the assignment.
+-        type: u8
++        type: u32
+       -
+         name: offload-block
+         doc: |
+@@ -336,7 +336,7 @@ attribute-sets:
+           every offloaded flow of the device. A request with 1 while the
+           block stands drops them again. 0 ends the block. The block belongs
+           to the socket that set it and ends when that socket closes.
+-        type: u8
++        type: u32
+         checks:
+           max: 1
+   -
+@@ -431,7 +431,7 @@ attribute-sets:
+           may be offloaded to a forwarding engine. Set it for a GEM port
+           whose service needs a tagging or filtering operation that the
+           802.1p mappers of this family do not describe.
+-        type: u8
++        type: u32
+         checks:
+           max: 1
+       -
+@@ -444,7 +444,7 @@ attribute-sets:
+           encryption state of ITU-T G.988 clause 9.2.3. It is 0 while the
+           MAC does not carry the GEM port. A change sends no notification.
+           Absent when the driver does not report it.
+-        type: u8
++        type: u32
+   -
+     name: gem-map
+     attributes:
+@@ -479,6 +479,7 @@ attribute-sets:
+         type: u32
+         checks:
+           min: 1
++          max: s32-max
+   -
+     name: gem-stats
+     attributes:
+@@ -625,7 +626,7 @@ attribute-sets:
+           (ITU-T G.984.3 clause 8.1.3.6.2). The counters of this set are
+           those of the downstream. Absent when the driver does not report
+           it, and in the gpon mode outside the activation state O5.
+-        type: u8
++        type: u32
+   -
+     name: tc-stats
+     attributes:
+--- a/net/pon/pon-nl-gen.c
++++ b/net/pon/pon-nl-gen.c
+@@ -30,6 +30,11 @@ static const struct netlink_range_valida
+ 	.max	= 65534ULL,
+ };
+ 
++static const struct netlink_range_validation pon_a_gem_map_ifindex_range = {
++	.min	= 1ULL,
++	.max	= S32_MAX,
++};
++
+ static const struct netlink_range_validation pon_a_gem_stats_gem_id_range = {
+ 	.min	= 1ULL,
+ 	.max	= 65534ULL,
+@@ -46,7 +51,7 @@ static const struct nla_policy pon_dev_s
+ 	[PON_A_DEV_MODE] = NLA_POLICY_MAX(NLA_U32, 2),
+ 	[PON_A_DEV_SERIAL] = NLA_POLICY_EXACT_LEN(8),
+ 	[PON_A_DEV_REGISTRATION_ID] = NLA_POLICY_MAX_LEN(36),
+-	[PON_A_DEV_ENABLE] = NLA_POLICY_MAX(NLA_U8, 1),
++	[PON_A_DEV_ENABLE] = NLA_POLICY_MAX(NLA_U32, 1),
+ 	[PON_A_DEV_DISABLED] = { .type = NLA_FLAG, },
+ };
+ 
+@@ -93,7 +98,7 @@ static const struct nla_policy pon_gem_n
+ 	[PON_A_GEM_TCONT_INDEX] = NLA_POLICY_FULL_RANGE(NLA_U32, &pon_a_gem_tcont_index_range),
+ 	[PON_A_GEM_KEY_RING] = NLA_POLICY_MAX(NLA_U32, 3),
+ 	[PON_A_GEM_QUEUE] = NLA_POLICY_MAX(NLA_U32, 7),
+-	[PON_A_GEM_NO_OFFLOAD] = NLA_POLICY_MAX(NLA_U8, 1),
++	[PON_A_GEM_NO_OFFLOAD] = NLA_POLICY_MAX(NLA_U32, 1),
+ };
+ 
+ /* PON_CMD_GEM_DEL - do */
+@@ -112,7 +117,7 @@ static const struct nla_policy pon_gem_m
+ 	[PON_A_GEM_MAP_DEV_ID] = NLA_POLICY_MIN(NLA_U32, 1),
+ 	[PON_A_GEM_MAP_GEM_ID] = NLA_POLICY_FULL_RANGE(NLA_U32, &pon_a_gem_map_gem_id_range),
+ 	[PON_A_GEM_MAP_PBIT] = NLA_POLICY_MAX(NLA_U32, 7),
+-	[PON_A_GEM_MAP_IFINDEX] = NLA_POLICY_MIN(NLA_U32, 1),
++	[PON_A_GEM_MAP_IFINDEX] = NLA_POLICY_FULL_RANGE(NLA_U32, &pon_a_gem_map_ifindex_range),
+ };
+ 
+ /* PON_CMD_GEM_MAP_DEL - do */
+@@ -120,7 +125,7 @@ static const struct nla_policy pon_gem_m
+ 	[PON_A_GEM_MAP_DEV_ID] = NLA_POLICY_MIN(NLA_U32, 1),
+ 	[PON_A_GEM_MAP_GEM_ID] = NLA_POLICY_FULL_RANGE(NLA_U32, &pon_a_gem_map_gem_id_range),
+ 	[PON_A_GEM_MAP_PBIT] = NLA_POLICY_MAX(NLA_U32, 7),
+-	[PON_A_GEM_MAP_IFINDEX] = NLA_POLICY_MIN(NLA_U32, 1),
++	[PON_A_GEM_MAP_IFINDEX] = NLA_POLICY_FULL_RANGE(NLA_U32, &pon_a_gem_map_ifindex_range),
+ };
+ 
+ /* PON_CMD_OMCI_REGISTER - do */
+@@ -182,7 +187,7 @@ static const struct nla_policy pon_bcast
+ /* PON_CMD_OFFLOAD_BLOCK_SET - do */
+ static const struct nla_policy pon_offload_block_set_nl_policy[PON_A_DEV_OFFLOAD_BLOCK + 1] = {
+ 	[PON_A_DEV_ID] = NLA_POLICY_MIN(NLA_U32, 1),
+-	[PON_A_DEV_OFFLOAD_BLOCK] = NLA_POLICY_MAX(NLA_U8, 1),
++	[PON_A_DEV_OFFLOAD_BLOCK] = NLA_POLICY_MAX(NLA_U32, 1),
+ };
+ 
+ /* Ops table for pon */
+--- a/net/pon/pon_nl.c
++++ b/net/pon/pon_nl.c
+@@ -407,7 +407,7 @@ pon_nl_dev_fill(struct pon_dev *pdev, st
+ 			goto err_cancel_msg;
+ 	}
+ 
+-	if (nla_put_u8(rsp, PON_A_DEV_ENABLE, pdev->enabled))
++	if (nla_put_u32(rsp, PON_A_DEV_ENABLE, pdev->enabled))
+ 		goto err_cancel_msg;
+ 
+ 	if (pdev->ploam == PON_PLOAM_STATE_O7 &&
+@@ -415,10 +415,10 @@ pon_nl_dev_fill(struct pon_dev *pdev, st
+ 		goto err_cancel_msg;
+ 
+ 	if (!pon_dev_omcc_ready(pdev, &omcc_ready) &&
+-	    nla_put_u8(rsp, PON_A_DEV_OMCC_READY, omcc_ready))
++	    nla_put_u32(rsp, PON_A_DEV_OMCC_READY, omcc_ready))
+ 		goto err_cancel_msg;
+ 
+-	if (nla_put_u8(rsp, PON_A_DEV_OFFLOAD_BLOCK, pon_offload_blocked(pdev)))
++	if (nla_put_u32(rsp, PON_A_DEV_OFFLOAD_BLOCK, pon_offload_blocked(pdev)))
+ 		goto err_cancel_msg;
+ 
+ 	genlmsg_end(rsp, hdr);
+@@ -689,7 +689,7 @@ static int pon_nl_dev_set(struct genl_in
+ 	}
+ 
+ 	if (info->attrs[PON_A_DEV_ENABLE]) {
+-		bool on = nla_get_u8(info->attrs[PON_A_DEV_ENABLE]);
++		bool on = nla_get_u32(info->attrs[PON_A_DEV_ENABLE]);
+ 
+ 		err = pon_dev_enable(pdev, on, info->extack);
+ 		if (err) {
+@@ -1527,8 +1527,8 @@ int pon_nl_gem_new_doit(struct sk_buff *
+ 		return -EOPNOTSUPP;
+ 	}
+ 	cfg.queue = nla_get_u32_default(info->attrs[PON_A_GEM_QUEUE], 0);
+-	cfg.no_offload = nla_get_u8_default(info->attrs[PON_A_GEM_NO_OFFLOAD],
+-					    0);
++	cfg.no_offload = nla_get_u32_default(info->attrs[PON_A_GEM_NO_OFFLOAD],
++					     0);
+ 
+ 	if (cfg.tcont_valid) {
+ 		struct pon_tcont *tcont;
+@@ -1653,7 +1653,7 @@ static int pon_nl_gem_encrypted_put(stru
+ 	    pdev->ops->gem_encrypted(pdev, gem_id, &encrypted))
+ 		return 0;
+ 
+-	return nla_put_u8(rsp, PON_A_GEM_ENCRYPTED, encrypted);
++	return nla_put_u32(rsp, PON_A_GEM_ENCRYPTED, encrypted);
+ }
+ 
+ /**
+@@ -1682,7 +1682,7 @@ pon_nl_gem_fill(struct pon_dev *pdev, st
+ 	    nla_put_u32(rsp, PON_A_GEM_DIR, cfg->dir) ||
+ 	    nla_put_u32(rsp, PON_A_GEM_KEY_RING, cfg->key_ring) ||
+ 	    nla_put_u32(rsp, PON_A_GEM_QUEUE, cfg->queue) ||
+-	    nla_put_u8(rsp, PON_A_GEM_NO_OFFLOAD, cfg->no_offload))
++	    nla_put_u32(rsp, PON_A_GEM_NO_OFFLOAD, cfg->no_offload))
+ 		goto err_cancel_msg;
+ 
+ 	if (cfg->tcont_valid &&
+@@ -2006,7 +2006,7 @@ static int pon_nl_upstream_fec_put(struc
+ 	if (!pdev->ops->upstream_fec || pdev->ops->upstream_fec(pdev, &on))
+ 		return 0;
+ 
+-	return nla_put_u8(rsp, PON_A_FEC_UPSTREAM_FEC, on);
++	return nla_put_u32(rsp, PON_A_FEC_UPSTREAM_FEC, on);
+ }
+ 
+ /**
+@@ -2727,7 +2727,7 @@ int pon_nl_offload_block_set_doit(struct
+ 	if (GENL_REQ_ATTR_CHECK(info, PON_A_DEV_OFFLOAD_BLOCK))
+ 		return -EINVAL;
+ 
+-	err = pon_offload_block_set(pdev, info->snd_portid, nla_get_u8(on));
++	err = pon_offload_block_set(pdev, info->snd_portid, nla_get_u32(on));
+ 	if (err) {
+ 		NL_SET_ERR_MSG(info->extack,
+ 			       "another socket blocks the offload");
+--- a/net/pon/tests/nl.c
++++ b/net/pon/tests/nl.c
+@@ -77,12 +77,6 @@ static void t_put_opt(struct pon_test_ct
+ 		t_put_u32(ctx, skb, type, value);
+ }
+ 
+-static void t_put_u8(struct pon_test_ctx *ctx, struct sk_buff *skb, int type,
+-		     u8 value)
+-{
+-	KUNIT_ASSERT_EQ(ctx->test, nla_put_u8(skb, type, value), 0);
+-}
+-
+ static void t_put_str(struct pon_test_ctx *ctx, struct sk_buff *skb, int type,
+ 		      const char *value)
+ {
+@@ -154,27 +148,21 @@ static struct nlattr **t_parse(struct po
+ static u32 t_u32(struct pon_test_ctx *ctx, const struct nlattr *attr)
+ {
+ 	KUNIT_ASSERT_NOT_NULL(ctx->test, attr);
++	KUNIT_ASSERT_EQ(ctx->test, nla_len(attr), sizeof(u32));
+ 
+ 	return nla_get_u32(attr);
+ }
+ 
+-static u8 t_u8(struct pon_test_ctx *ctx, const struct nlattr *attr)
+-{
+-	KUNIT_ASSERT_NOT_NULL(ctx->test, attr);
+-
+-	return nla_get_u8(attr);
+-}
+-
+ static void t_obj_gen_restore(void *value)
+ {
+ 	atomic_set(&pon_nl_obj_gen, *(int *)value);
+ }
+ 
+-static int t_dev_set_enable(struct pon_test_ctx *ctx, u8 on)
++static int t_dev_set_enable(struct pon_test_ctx *ctx, u32 on)
+ {
+ 	struct sk_buff *skb = t_msg(ctx, PON_CMD_DEV_SET);
+ 
+-	t_put_u8(ctx, skb, PON_A_DEV_ENABLE, on);
++	t_put_u32(ctx, skb, PON_A_DEV_ENABLE, on);
+ 
+ 	return t_request(ctx, skb);
+ }
+@@ -250,13 +238,13 @@ static int t_gem_new_down(struct pon_tes
+ }
+ 
+ static int t_gem_new_no_offload(struct pon_test_ctx *ctx, u32 gem_id,
+-				u8 no_offload)
++				u32 no_offload)
+ {
+ 	struct sk_buff *skb = t_msg(ctx, PON_CMD_GEM_NEW);
+ 
+ 	t_put_u32(ctx, skb, PON_A_GEM_ID, gem_id);
+ 	t_put_u32(ctx, skb, PON_A_GEM_DIR, PON_GEM_DIR_DOWNSTREAM);
+-	t_put_u8(ctx, skb, PON_A_GEM_NO_OFFLOAD, no_offload);
++	t_put_u32(ctx, skb, PON_A_GEM_NO_OFFLOAD, no_offload);
+ 
+ 	return t_request(ctx, skb);
+ }
+@@ -570,7 +558,7 @@ static void pon_nl_dev_set_identity_busy
+ 
+ 	skb = t_msg(ctx, PON_CMD_DEV_SET);
+ 	t_put_str(ctx, skb, PON_A_DEV_SERIAL, T_SERIAL);
+-	t_put_u8(ctx, skb, PON_A_DEV_ENABLE, 1);
++	t_put_u32(ctx, skb, PON_A_DEV_ENABLE, 1);
+ 	KUNIT_ASSERT_EQ(test, t_request(ctx, skb), 0);
+ 	KUNIT_ASSERT_EQ(test, ctx->identities, 1);
+ 
+@@ -582,7 +570,7 @@ static void pon_nl_dev_set_identity_busy
+ 	skb = t_msg(ctx, PON_CMD_DEV_SET);
+ 	t_put_str(ctx, skb, PON_A_DEV_SERIAL, T_SERIAL);
+ 	t_put_u32(ctx, skb, PON_A_DEV_MODE, PON_MODE_XGS_PON);
+-	t_put_u8(ctx, skb, PON_A_DEV_ENABLE, 1);
++	t_put_u32(ctx, skb, PON_A_DEV_ENABLE, 1);
+ 	KUNIT_EXPECT_EQ(test, t_request(ctx, skb), 0);
+ 	KUNIT_EXPECT_EQ(test, ctx->identities, 2);
+ 
+@@ -642,7 +630,7 @@ static void pon_nl_dev_set_reg_id_empty_
+ 	skb = t_msg(ctx, PON_CMD_DEV_SET);
+ 	KUNIT_ASSERT_EQ(test, nla_put(skb, PON_A_DEV_REGISTRATION_ID, 0, NULL),
+ 			0);
+-	t_put_u8(ctx, skb, PON_A_DEV_ENABLE, 1);
++	t_put_u32(ctx, skb, PON_A_DEV_ENABLE, 1);
+ 	KUNIT_EXPECT_EQ(test, t_request(ctx, skb), -EINVAL);
+ 
+ 	KUNIT_EXPECT_EQ(test, ctx->identities, 0);
+@@ -673,7 +661,7 @@ static void pon_nl_dev_set_enable_fail_t
+ 	ctx->enable_err = -EIO;
+ 	skb = t_msg(ctx, PON_CMD_DEV_SET);
+ 	t_put_str(ctx, skb, PON_A_DEV_SERIAL, T_SERIAL);
+-	t_put_u8(ctx, skb, PON_A_DEV_ENABLE, 1);
++	t_put_u32(ctx, skb, PON_A_DEV_ENABLE, 1);
+ 	KUNIT_EXPECT_EQ(test, t_request(ctx, skb), -EIO);
+ 	KUNIT_EXPECT_EQ(test, ctx->enables, 1);
+ 
+@@ -681,7 +669,7 @@ static void pon_nl_dev_set_enable_fail_t
+ 	KUNIT_ASSERT_NOT_NULL(test, tb[PON_A_DEV_SERIAL]);
+ 	KUNIT_EXPECT_MEMEQ(test, nla_data(tb[PON_A_DEV_SERIAL]), T_SERIAL,
+ 			   PON_SERIAL_LEN);
+-	KUNIT_EXPECT_EQ(test, t_u8(ctx, tb[PON_A_DEV_ENABLE]), 0);
++	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_DEV_ENABLE]), 0);
+ 	KUNIT_EXPECT_FALSE(test, ctx->pdev->enabled);
+ }
+ 
+@@ -696,12 +684,12 @@ static void pon_nl_dev_set_enable_test(s
+ 
+ 	t_dev_get(ctx, tb);
+ 	KUNIT_ASSERT_NOT_NULL(test, tb[PON_A_DEV_ENABLE]);
+-	KUNIT_EXPECT_EQ(test, t_u8(ctx, tb[PON_A_DEV_ENABLE]), 1);
++	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_DEV_ENABLE]), 1);
+ 
+ 	KUNIT_ASSERT_EQ(test, t_dev_set_enable(ctx, 0), 0);
+ 	KUNIT_EXPECT_FALSE(test, ctx->enable_on);
+ 	t_dev_get(ctx, tb);
+-	KUNIT_EXPECT_EQ(test, t_u8(ctx, tb[PON_A_DEV_ENABLE]), 0);
++	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_DEV_ENABLE]), 0);
+ }
+ 
+ static void pon_nl_dev_get_disabled_test(struct kunit *test)
+@@ -1968,13 +1956,13 @@ static void pon_nl_fec_upstream_test(str
+ 	KUNIT_ASSERT_EQ(test, t_simple_get(ctx, PON_CMD_FEC_GET, tb,
+ 					   PON_A_FEC_MAX), 0);
+ 	KUNIT_ASSERT_NOT_NULL(test, tb[PON_A_FEC_UPSTREAM_FEC]);
+-	KUNIT_EXPECT_EQ(test, t_u8(ctx, tb[PON_A_FEC_UPSTREAM_FEC]), 0);
++	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_FEC_UPSTREAM_FEC]), 0);
+ 
+ 	ctx->upstream_fec = true;
+ 	KUNIT_ASSERT_EQ(test, t_simple_get(ctx, PON_CMD_FEC_GET, tb,
+ 					   PON_A_FEC_MAX), 0);
+ 	KUNIT_ASSERT_NOT_NULL(test, tb[PON_A_FEC_UPSTREAM_FEC]);
+-	KUNIT_EXPECT_EQ(test, t_u8(ctx, tb[PON_A_FEC_UPSTREAM_FEC]), 1);
++	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_FEC_UPSTREAM_FEC]), 1);
+ 
+ 	ctx->upstream_fec_err = -ENETDOWN;
+ 	KUNIT_ASSERT_EQ(test, t_simple_get(ctx, PON_CMD_FEC_GET, tb,
+@@ -2009,13 +1997,13 @@ static void pon_nl_event_alloc_test(stru
+ 			T_OTHER_ALLOC_ID);
+ }
+ 
+-static void t_omcc_ready_expect(struct pon_test_ctx *ctx, u8 ready)
++static void t_omcc_ready_expect(struct pon_test_ctx *ctx, u32 ready)
+ {
+ 	struct nlattr *tb[PON_A_DEV_MAX + 1];
+ 
+ 	t_dev_get(ctx, tb);
+ 	KUNIT_ASSERT_NOT_NULL(ctx->test, tb[PON_A_DEV_OMCC_READY]);
+-	KUNIT_EXPECT_EQ(ctx->test, t_u8(ctx, tb[PON_A_DEV_OMCC_READY]), ready);
++	KUNIT_EXPECT_EQ(ctx->test, t_u32(ctx, tb[PON_A_DEV_OMCC_READY]), ready);
+ }
+ 
+ static void t_mode_gpon_set(struct pon_test_ctx *ctx)
+@@ -2647,7 +2635,7 @@ static void pon_nl_dev_change_ntf_test(s
+ 	ctx->enable_err = -EIO;
+ 	skb = t_msg(ctx, PON_CMD_DEV_SET);
+ 	t_put_str(ctx, skb, PON_A_DEV_SERIAL, T_SERIAL);
+-	t_put_u8(ctx, skb, PON_A_DEV_ENABLE, 1);
++	t_put_u32(ctx, skb, PON_A_DEV_ENABLE, 1);
+ 	KUNIT_ASSERT_EQ(test, t_request(ctx, skb), -EIO);
+ 	KUNIT_EXPECT_NOT_NULL(test,
+ 			      pon_test_nl_ntf(ctx, PON_CMD_DEV_CHANGE_NTF));
+@@ -2753,7 +2741,7 @@ static void pon_nl_gem_get_attrs_test(st
+ 	t_put_u32(ctx, skb, PON_A_GEM_TCONT_INDEX, T_TCONT_INDEX);
+ 	t_put_u32(ctx, skb, PON_A_GEM_KEY_RING, PON_GEM_KEY_RING_UNICAST);
+ 	t_put_u32(ctx, skb, PON_A_GEM_QUEUE, T_GEM_QUEUE);
+-	t_put_u8(ctx, skb, PON_A_GEM_NO_OFFLOAD, 1);
++	t_put_u32(ctx, skb, PON_A_GEM_NO_OFFLOAD, 1);
+ 	KUNIT_ASSERT_EQ(test, t_request(ctx, skb), 0);
+ 	KUNIT_EXPECT_EQ(test, t_gem_cfg(ctx, T_GEM_ID).queue, T_GEM_QUEUE);
+ 
+@@ -2765,7 +2753,7 @@ static void pon_nl_gem_get_attrs_test(st
+ 	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_GEM_KEY_RING]),
+ 			PON_GEM_KEY_RING_UNICAST);
+ 	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_GEM_QUEUE]), T_GEM_QUEUE);
+-	KUNIT_EXPECT_EQ(test, t_u8(ctx, tb[PON_A_GEM_NO_OFFLOAD]), 1);
++	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_GEM_NO_OFFLOAD]), 1);
+ }
+ 
+ static void pon_nl_gem_get_encrypted_test(struct kunit *test)
+@@ -2776,12 +2764,12 @@ static void pon_nl_gem_get_encrypted_tes
+ 	KUNIT_ASSERT_EQ(test, t_gem_new_down(ctx, T_GEM_ID), 0);
+ 	t_gem_attrs_get(ctx, tb);
+ 	KUNIT_ASSERT_NOT_NULL(test, tb[PON_A_GEM_ENCRYPTED]);
+-	KUNIT_EXPECT_EQ(test, t_u8(ctx, tb[PON_A_GEM_ENCRYPTED]), 0);
++	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_GEM_ENCRYPTED]), 0);
+ 
+ 	ctx->gem_encrypted = true;
+ 	t_gem_attrs_get(ctx, tb);
+ 	KUNIT_ASSERT_NOT_NULL(test, tb[PON_A_GEM_ENCRYPTED]);
+-	KUNIT_EXPECT_EQ(test, t_u8(ctx, tb[PON_A_GEM_ENCRYPTED]), 1);
++	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_GEM_ENCRYPTED]), 1);
+ 
+ 	ctx->gem_encrypted_err = -EIO;
+ 	t_gem_attrs_get(ctx, tb);
+@@ -2800,7 +2788,7 @@ static void pon_nl_gem_new_encrypted_tes
+ 
+ 	t_put_u32(ctx, skb, PON_A_GEM_ID, T_GEM_ID);
+ 	t_put_u32(ctx, skb, PON_A_GEM_DIR, PON_GEM_DIR_DOWNSTREAM);
+-	t_put_u8(ctx, skb, PON_A_GEM_ENCRYPTED, 1);
++	t_put_u32(ctx, skb, PON_A_GEM_ENCRYPTED, 1);
+ 	KUNIT_EXPECT_EQ(test, t_request(ctx, skb), -EINVAL);
+ 	KUNIT_EXPECT_EQ(test, ctx->gem_adds, 0);
+ }
+@@ -2811,7 +2799,7 @@ static void pon_nl_dev_set_disabled_enab
+ 	struct sk_buff *skb = t_msg(ctx, PON_CMD_DEV_SET);
+ 
+ 	KUNIT_ASSERT_EQ(test, nla_put_flag(skb, PON_A_DEV_DISABLED), 0);
+-	t_put_u8(ctx, skb, PON_A_DEV_ENABLE, 1);
++	t_put_u32(ctx, skb, PON_A_DEV_ENABLE, 1);
+ 	KUNIT_ASSERT_EQ(test, t_request(ctx, skb), 0);
+ 	KUNIT_EXPECT_EQ(test, ctx->identities, 1);
+ 	KUNIT_EXPECT_TRUE(test, ctx->identity.disabled);
+@@ -2857,21 +2845,21 @@ static int t_bcast_key_set(struct pon_te
+ 	return t_request(ctx, skb);
+ }
+ 
+-static int t_offload_block_set(struct pon_test_ctx *ctx, u8 on)
++static int t_offload_block_set(struct pon_test_ctx *ctx, u32 on)
+ {
+ 	struct sk_buff *skb = t_msg(ctx, PON_CMD_OFFLOAD_BLOCK_SET);
+ 
+-	t_put_u8(ctx, skb, PON_A_DEV_OFFLOAD_BLOCK, on);
++	t_put_u32(ctx, skb, PON_A_DEV_OFFLOAD_BLOCK, on);
+ 
+ 	return t_request(ctx, skb);
+ }
+ 
+-static void t_offload_block_expect(struct pon_test_ctx *ctx, u8 on)
++static void t_offload_block_expect(struct pon_test_ctx *ctx, u32 on)
+ {
+ 	struct nlattr *tb[PON_A_DEV_MAX + 1];
+ 
+ 	t_dev_get(ctx, tb);
+-	KUNIT_EXPECT_EQ(ctx->test, t_u8(ctx, tb[PON_A_DEV_OFFLOAD_BLOCK]), on);
++	KUNIT_EXPECT_EQ(ctx->test, t_u32(ctx, tb[PON_A_DEV_OFFLOAD_BLOCK]), on);
+ 	KUNIT_EXPECT_EQ(ctx->test, pon_netdev_offload_blocked(ctx->netdev), on);
+ }
+ 
+@@ -2898,7 +2886,7 @@ static void pon_nl_offload_block_test(st
+ 	ntf = pon_test_nl_ntf(ctx, PON_CMD_DEV_CHANGE_NTF);
+ 	KUNIT_ASSERT_NOT_NULL(test, ntf);
+ 	tb = t_parse(ctx, ntf, PON_A_DEV_MAX);
+-	KUNIT_EXPECT_EQ(test, t_u8(ctx, tb[PON_A_DEV_OFFLOAD_BLOCK]), 1);
++	KUNIT_EXPECT_EQ(test, t_u32(ctx, tb[PON_A_DEV_OFFLOAD_BLOCK]), 1);
+ 
+ 	KUNIT_EXPECT_EQ(test, t_offload_block_set(ctx, 0), 0);
+ 	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, 1);
+@@ -3044,12 +3032,11 @@ static void pon_nl_policy_dev_test(struc
+ 	struct pon_test_ctx *ctx = test->priv;
+ 	struct sk_buff *skb;
+ 
+-	skb = t_msg(ctx, PON_CMD_DEV_SET);
+-	t_put_u8(ctx, skb, PON_A_DEV_ENABLE, 2);
+-	KUNIT_EXPECT_EQ(test, t_request(ctx, skb), -ERANGE);
++	KUNIT_EXPECT_EQ(test, t_dev_set_enable(ctx, 2), -ERANGE);
++	KUNIT_EXPECT_EQ(test, t_dev_set_enable(ctx, U8_MAX + 1), -ERANGE);
+ 
+ 	skb = t_msg(ctx, PON_CMD_DEV_SET);
+-	t_put_u8(ctx, skb, PON_A_DEV_DISABLED, 1);
++	t_put_u32(ctx, skb, PON_A_DEV_DISABLED, 1);
+ 	KUNIT_EXPECT_EQ(test, t_request(ctx, skb), -ERANGE);
+ 
+ 	KUNIT_EXPECT_EQ(test, t_bound_bin(ctx, PON_A_DEV_SERIAL,
+@@ -3085,6 +3072,9 @@ static void pon_nl_policy_obj_test(struc
+ 	t_put_u32(ctx, skb, PON_A_GEM_DIR, PON_GEM_DIR_DOWNSTREAM);
+ 	t_put_u32(ctx, skb, PON_A_GEM_QUEUE, T_GEM_QUEUE_MAX + 1);
+ 	KUNIT_EXPECT_EQ(test, t_request(ctx, skb), -ERANGE);
++	KUNIT_EXPECT_EQ(test, t_gem_new_no_offload(ctx, T_GEM_ID, 2), -ERANGE);
++	KUNIT_EXPECT_EQ(test, t_gem_new_no_offload(ctx, T_GEM_ID, U8_MAX + 1),
++			-ERANGE);
+ 	KUNIT_EXPECT_EQ(test, ctx->gem_adds, 0);
+ 
+ 	KUNIT_EXPECT_EQ(test, t_map_main(ctx, PON_CMD_GEM_MAP_NEW, T_GEM_ID,
+@@ -3093,9 +3083,42 @@ static void pon_nl_policy_obj_test(struc
+ 					 T_PBIT_MAX + 1), -ERANGE);
+ 	KUNIT_EXPECT_EQ(test, t_map(ctx, PON_CMD_GEM_MAP_NEW, T_GEM_ID, T_PBIT,
+ 				    0), -ERANGE);
++	KUNIT_EXPECT_EQ(test, t_map(ctx, PON_CMD_GEM_MAP_NEW, T_GEM_ID, T_PBIT,
++				    (u32)S32_MAX + 1), -ERANGE);
++	KUNIT_EXPECT_EQ(test, t_map(ctx, PON_CMD_GEM_MAP_DEL, T_GEM_ID, T_PBIT,
++				    (u32)S32_MAX + 1), -ERANGE);
+ 	KUNIT_EXPECT_EQ(test, t_map_count(ctx, NULL), 0);
+ }
+ 
++static int t_one_byte(struct pon_test_ctx *ctx, struct sk_buff *skb, int type)
++{
++	KUNIT_ASSERT_EQ(ctx->test, nla_put_u8(skb, type, 1), 0);
++
++	return t_request(ctx, skb);
++}
++
++static void pon_nl_policy_one_byte_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct sk_buff *skb;
++
++	KUNIT_EXPECT_EQ(test, t_one_byte(ctx, t_msg(ctx, PON_CMD_DEV_SET),
++					 PON_A_DEV_ENABLE), -EINVAL);
++	KUNIT_EXPECT_EQ(test, ctx->enables, 0);
++
++	KUNIT_EXPECT_EQ(test,
++			t_one_byte(ctx, t_msg(ctx, PON_CMD_OFFLOAD_BLOCK_SET),
++				   PON_A_DEV_OFFLOAD_BLOCK), -EINVAL);
++	t_offload_block_expect(ctx, 0);
++
++	skb = t_msg(ctx, PON_CMD_GEM_NEW);
++	t_put_u32(ctx, skb, PON_A_GEM_ID, T_GEM_ID);
++	t_put_u32(ctx, skb, PON_A_GEM_DIR, PON_GEM_DIR_DOWNSTREAM);
++	KUNIT_EXPECT_EQ(test, t_one_byte(ctx, skb, PON_A_GEM_NO_OFFLOAD),
++			-EINVAL);
++	KUNIT_EXPECT_EQ(test, ctx->gem_adds, 0);
++}
++
+ static void pon_nl_dump_filter_resume_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -3893,6 +3916,7 @@ static struct kunit_case pon_nl_test_cas
+ 	KUNIT_CASE(pon_nl_omci_tx_no_pdu_test),
+ 	KUNIT_CASE(pon_nl_policy_dev_test),
+ 	KUNIT_CASE(pon_nl_policy_obj_test),
++	KUNIT_CASE(pon_nl_policy_one_byte_test),
+ 	KUNIT_CASE(pon_nl_dump_filter_resume_test),
+ 	KUNIT_CASE(pon_nl_offload_block_test),
+ 	KUNIT_CASE(pon_nl_offload_block_busy_test),
+--- a/net/pon/tests/pcs.c
++++ b/net/pon/tests/pcs.c
+@@ -184,7 +184,7 @@ static bool t_lods(struct pon_test_ctx *
+ 	return test_bit(PON_ALARM_LODS, &ctx->pdev->alarms);
+ }
+ 
+-static int t_enable(struct pon_test_ctx *ctx, u8 on)
++static int t_enable(struct pon_test_ctx *ctx, u32 on)
+ {
+ 	struct nlmsghdr *reply;
+ 	struct sk_buff *skb;
+@@ -192,7 +192,7 @@ static int t_enable(struct pon_test_ctx
+ 	skb = pon_test_nl_new(ctx, PON_CMD_DEV_SET, 0);
+ 	KUNIT_ASSERT_EQ(ctx->test,
+ 			nla_put_u32(skb, PON_A_DEV_ID, ctx->pdev->id), 0);
+-	KUNIT_ASSERT_EQ(ctx->test, nla_put_u8(skb, PON_A_DEV_ENABLE, on), 0);
++	KUNIT_ASSERT_EQ(ctx->test, nla_put_u32(skb, PON_A_DEV_ENABLE, on), 0);
+ 
+ 	return pon_test_nl_request(ctx, skb, &reply);
+ }

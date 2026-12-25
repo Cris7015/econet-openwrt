@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 09:09:41 +0100
+Subject: [PATCH] net: pon: complete the contract of the driver callbacks
+
+The documentation of the driver callbacks misses or misstates some rules
+that the core or its users need. pcs_link and pon_nl_dev_set() said that
+the core forgets the link before each call of the enable callback.
+pon_dev_enable() does that after a stop only.
+
+Add the missing rules to pon.rst:
+
+- How a forwarding engine closes the gap between pon_netdev_info_get() and
+  the insert of the flow. It needs a generation that flow_flush advances
+  also when it finds no flow.
+- The return value of the callbacks and what the core keeps after an error.
+  tcont_set and gem_add also run to restore a stored configuration, and
+  pon_dev_unregister() stops the link. The errno goes nowhere then.
+- The order of pon_pcs_lock and the other locks.
+- An error of gem_stats ends the whole dump.
+- The channel of a T-CONT must fit PON_TX_CHANNELS, because the core keeps
+  it in a u8 and in a bitmap of that size.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/networking/pon.rst | 38 ++++++++++++++++++++++++++++++++
+ include/net/pon/types.h          |  7 +++---
+ net/pon/pon_nl.c                 |  4 +---
+ 3 files changed, 43 insertions(+), 6 deletions(-)
+
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -228,6 +228,27 @@ rtnl, which another task can hold for a
+ machine must not wait with it. It takes the instance lock, so it cannot
+ overtake the event that asked for it.
+ 
++The pairing of a PON PCS with an instance has a lock of its own,
++``pon_pcs_lock``. The core takes it before the instance lock and never together
++with rtnl or ``pon_devs_lock``.
++
++The callbacks of ``struct pon_dev_ops`` that return ``int`` return 0 or a
++negative errno, unless their description says otherwise:
++
++- When a callback that a netlink request calls refuses, the request fails with
++  its errno. The core then does not store what this callback refused, so the
++  driver keeps what it had too. Settings that an earlier callback of the same
++  request took stay: a ``dev-set`` whose ``enable`` fails keeps the identity.
++- The core also calls ``tcont_set`` and ``gem_add`` with the stored
++  configuration to restore a T-CONT and its GEM ports after a refused
++  ``tcont-set``. It only logs an error of these calls. The core and the driver
++  then hold different bindings until the next request that sets them.
++- ``pon_dev_unregister()`` stops the link through ``enable`` and ignores the
++  errno.
++- An error of ``gem_stats`` ends the whole ``gem-stats-get`` dump. A driver
++  returns 0 for a GEM port that has not counted anything yet.
++- The channel that ``tcont_channel`` returns is less than ``PON_TX_CHANNELS``.
++
+ A driver arms its activation timers as ``pon_delayed_work``, so their handlers
+ run in the same context. ``pon_work_cancel()`` and
+ ``pon_delayed_work_cancel()`` must be called with the instance lock held,
+@@ -401,6 +422,23 @@ a daemon that crashes does not leave the
+ the session: a lock is a setting in the MIB of the ONU, which outlives a loss
+ of signal. ``dev-get`` shows the block to every reader as ``offload-block``.
+ 
++The driver of the forwarding engine asks ``pon_netdev_offload_blocked()`` for
++the device a flow arrives on and ``pon_netdev_info_get()`` for the one it
++leaves by. Both answers can be out of date as soon as the functions return,
++because a GEM port, a mapper rule, a channel or the block can change before the
++driver binds the flow. The driver closes this gap with a generation:
++
++- ``flow_flush`` advances the generation in each call, also when it finds no
++  flow. It does this under the lock that protects the flow table of the
++  engine.
++- The driver reads the generation before it calls the two functions.
++- When it inserts the flow, it compares the generation under the lock of the
++  flow table. If the generation changed, it refuses the flow.
++
++The two functions take the instance lock and may sleep. The core calls
++``flow_flush`` with that lock held, so the driver does not call them with the
++lock of the flow table held.
++
+ Upstream scheduling
+ ===================
+ 
+--- a/include/net/pon/types.h
++++ b/include/net/pon/types.h
+@@ -884,9 +884,10 @@ struct pon_dev_ops {
+ 	 *	      when the link differs from what it last passed on.
+ 	 *	      A loss the PCS reported is passed on as down even when the
+ 	 *	      level is back by the time the core reads it. Up follows
+-	 *	      then. The core forgets the link before each call of the
+-	 *	      enable callback, so up comes again once a restarted link
+-	 *	      has sync. The driver reads the level itself with
++	 *	      then. The core forgets the link when it stops the link
++	 *	      with the enable callback, so up comes again once a
++	 *	      restarted link has sync. A repeated start does not
++	 *	      forget it. The driver reads the level itself with
+ 	 *	      pon_dev_pcs_sync(). Runs in the instance's context with
+ 	 *	      the lock held and may sleep.
+ 	 */
+--- a/net/pon/pon_nl.c
++++ b/net/pon/pon_nl.c
+@@ -580,9 +580,7 @@ static enum pon_mode pon_nl_identity_mod
+  * restores the emergency stop state O7 of G.9807.1 Table C.12.1 and G.984.3
+  * clause 10.2.2 (which persists over a reboot) and is accepted only while the
+  * link is disabled. A PON_CMD_DEV_CHANGE_NTF follows once the identity
+- * changed, even when the enable op then fails. The link the attached PON PCS
+- * last reported is forgotten before the enable op, so that the driver hears
+- * of it again once the restarted link has sync.
++ * changed, even when the enable op then fails.
+  *
+  * Context: Called with the device lock held by pon_device_get_locked().
+  * Return: 0, or a negative errno.

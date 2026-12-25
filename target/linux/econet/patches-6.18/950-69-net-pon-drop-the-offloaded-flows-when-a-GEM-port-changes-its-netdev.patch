@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: John Crispin <john@phrozen.org>
+Date: Sat, 26 Dec 2026 09:56:05 +0100
+Subject: [PATCH] net: pon: drop the offloaded flows when a GEM port changes
+ its netdev
+
+A GEM network device takes over the downstream frames of its GEM port from
+the gem-mapper device or the PON data interface, and gives them back when
+it is deleted. The core does not tell the forwarding engine. A downstream
+flow that the engine bound before keeps the old ingress device: its frames
+bypass the new network device until another flush or the end of the flow.
+
+Call flow_flush for the GEM port in pon_gem_link_attach() and in
+pon_gem_link_detach(), after the change is visible to pon_dev_rx(). A flow
+that is resolved while the change is made then sees a new flush generation.
+
+Signed-off-by: John Crispin <john@phrozen.org>
+---
+ Documentation/networking/pon.rst | 10 +++++-----
+ include/net/pon/types.h          |  3 ++-
+ net/pon/pon_conduit.c            |  9 +++++----
+ net/pon/pon_gem.c                |  2 ++
+ net/pon/tests/conduit.c          | 23 +++++++++++++++++++++++
+ net/pon/tests/fixture.c          |  1 +
+ net/pon/tests/pon_test.h         |  1 +
+ 7 files changed, 39 insertions(+), 10 deletions(-)
+
+--- a/Documentation/networking/pon.rst
++++ b/Documentation/networking/pon.rst
+@@ -444,11 +444,11 @@ driver binds the flow. The driver closes
+   flow table. If the generation changed, it refuses the flow.
+ 
+ The core calls ``flow_flush`` when an answer of these two functions can have
+-changed for a bound flow, when a mapper rule changes the network device that a
+-GEM port delivers to, or when no request would remove the flows any more. A
+-``tcont-set`` that changes nothing drops no flow. A flow that arrives from the
+-PON names no GEM port, so the driver drops it in each call, also in one for a
+-single GEM port.
++changed for a bound flow, when a mapper rule or a GEM network device changes
++the network device that a GEM port delivers to, or when no request would remove
++the flows any more. A ``tcont-set`` that changes nothing drops no flow. A flow
++that arrives from the PON names no GEM port, so the driver drops it in each
++call, also in one for a single GEM port.
+ 
+ The two functions take the instance lock and may sleep. The core calls
+ ``flow_flush`` with that lock held, so the driver does not call them with the
+--- a/include/net/pon/types.h
++++ b/include/net/pon/types.h
+@@ -550,7 +550,8 @@ struct pon_conduit_ops {
+ 	/**
+ 	 * @flow_flush: drop the offloaded flows of one GEM port, or of every
+ 	 *		GEM port when @gem is PON_GEM_ANY, optional. A GEM port
+-	 *		that goes, a mapper rule that changes, a transmit
++	 *		that goes, a mapper rule that changes, a GEM network
++	 *		device that is created or deleted, a transmit
+ 	 *		channel that closes and a link that returns with its
+ 	 *		T-CONTs bound to other channels all leave bound flows
+ 	 *		naming something the ONU no longer means. The last
+--- a/net/pon/pon_conduit.c
++++ b/net/pon/pon_conduit.c
+@@ -688,10 +688,11 @@ EXPORT_SYMBOL_IF_KUNIT(pon_flow_block_se
+  *
+  * Nothing the conduit's engine holds about a GEM port outlives the GEM port
+  * itself, so the core tells it when one goes, when the rules that select one
+- * change, when a GEM port that refuses offload appears, before a transmit
+- * channel closes, when an alloc-id is released, when the activation state
+- * changes and when the MAC driver unregisters. The last unbind of a flow
+- * block drops them too, because nothing removes them one by one after it.
++ * change, when one gets or loses a network device of its own, when a GEM port
++ * that refuses offload appears, before a transmit channel closes, when an
++ * alloc-id is released, when the activation state changes and when the MAC
++ * driver unregisters. The last unbind of a flow block drops them too, because
++ * nothing removes them one by one after it.
+  *
+  * Context: Called with @pdev->lock held.
+  */
+--- a/net/pon/pon_gem.c
++++ b/net/pon/pon_gem.c
+@@ -224,6 +224,7 @@ static int pon_gem_link_attach(struct po
+ 	priv->link.pdev = pdev;
+ 	gem->gem_netdev = dev;
+ 	rcu_assign_pointer(dev->pon_dev, pdev);
++	pon_conduit_flow_flush(pdev, priv->gem_id);
+ 	pon_dev_carrier_update(pdev);
+ 
+ 	return 0;
+@@ -283,6 +284,7 @@ static void pon_gem_link_detach(struct p
+ 	gem = pon_gem_find(pdev, priv->gem_id);
+ 	if (gem && gem->gem_netdev == dev)
+ 		gem->gem_netdev = NULL;
++	pon_conduit_flow_flush(pdev, priv->gem_id);
+ }
+ 
+ /**
+--- a/net/pon/tests/conduit.c
++++ b/net/pon/tests/conduit.c
+@@ -2079,6 +2079,28 @@ static void pon_flush_mapper_dellink_tes
+ 	KUNIT_EXPECT_EQ(test, ctx->conduit_flush_gem, PON_GEM_ANY);
+ }
+ 
++static void pon_flush_gem_link_test(struct kunit *test)
++{
++	struct pon_test_ctx *ctx = test->priv;
++	struct net_device *dev;
++	unsigned int flushes;
++
++	KUNIT_ASSERT_EQ(test, pon_test_conduit_register(test), 0);
++	pon_test_gem_new(test, T_GEM_ID, T_TCONT_INDEX, T_TCONT_ALLOC_ID);
++	flushes = ctx->conduit_flushes;
++
++	dev = pon_test_gem_link_new(test, T_GEM_ID);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, flushes + 1);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flush_gem, T_GEM_ID);
++	KUNIT_EXPECT_PTR_EQ(test, ctx->conduit_flush_gem_netdev, dev);
++
++	ctx->conduit_flush_gem = PON_GEM_ANY;
++	pon_test_link_del(dev);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flushes, flushes + 2);
++	KUNIT_EXPECT_EQ(test, ctx->conduit_flush_gem, T_GEM_ID);
++	KUNIT_EXPECT_NULL(test, ctx->conduit_flush_gem_netdev);
++}
++
+ static void pon_flush_edge_test(struct kunit *test)
+ {
+ 	struct pon_test_ctx *ctx = test->priv;
+@@ -2881,6 +2903,7 @@ static struct kunit_case pon_conduit_tes
+ 	KUNIT_CASE(pon_flush_channel_close_test),
+ 	KUNIT_CASE(pon_flush_unregister_test),
+ 	KUNIT_CASE(pon_flush_mapper_dellink_test),
++	KUNIT_CASE(pon_flush_gem_link_test),
+ 	KUNIT_CASE(pon_flush_edge_test),
+ 	KUNIT_CASE(pon_flush_dealloc_test),
+ 	KUNIT_CASE(pon_pair_second_conduit_test),
+--- a/net/pon/tests/fixture.c
++++ b/net/pon/tests/fixture.c
+@@ -490,6 +490,7 @@ static void pon_test_conduit_flow_flush(
+ 
+ 	ctx->conduit_flushes++;
+ 	ctx->conduit_flush_gem = gem;
++	ctx->conduit_flush_gem_netdev = xa_load(&ctx->pdev->gem_netdevs, gem);
+ 	ctx->conduit_flush_going_away = READ_ONCE(ctx->pdev->going_away);
+ }
+ 
+--- a/net/pon/tests/pon_test.h
++++ b/net/pon/tests/pon_test.h
+@@ -131,6 +131,7 @@ struct pon_test_ctx {
+ 	int conduit_flow_setup_err;
+ 	unsigned int conduit_flushes;
+ 	u16 conduit_flush_gem;
++	struct net_device *conduit_flush_gem_netdev;
+ 	bool conduit_flush_going_away;
+ 	unsigned int conduit_channel_sets;
+ 	unsigned int conduit_channel_set;
