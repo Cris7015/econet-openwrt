@@ -1,0 +1,272 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cristian Papa <pcristian292@gmail.com>
+Date: Sun, 27 Dec 2026 02:01:58 -0300
+Subject: [PATCH] omcid: pass the tagged frames of a VEIP that a Huawei OLT
+ closes
+
+The Huawei OLT of Movistar in Argentina turns the default rules of the
+extended VLAN tagging operation for one tag and for two tags into discards.
+It does so on each Ethernet UNI and on the VEIP. A UNI also gets a rule for
+each VLAN of the service, 10, 11 and 12. The VEIP gets none:
+
+  f8000000 e8000000 c00f0000 000f0000
+  e8000000 e8000000 c00f0000 000f0000
+
+The bridge ports on the ANI side have VLAN tagging filters with forward
+operation 0x10, which pass their VLAN and discard untagged frames. Taken as
+written no frame of the router can leave the ONU: omcid drops the PPPoE
+discovery on VLAN 10 in tc, and the line has no service.
+
+Leave the operation of the VEIP out when its table holds such discards and
+nothing else. This is a departure for the Huawei OLT, matched on HWTC like
+the VLAN 1 rule of the IP host. One rule of the OLT in the table is enough to
+apply it as written.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Signed-off-by: Cristian Papa <pcristian292@gmail.com>
+---
+ omcid/README.md         |  9 ++++++
+ omcid/model/model.c     | 47 +++++++++++++++++++++++++++++
+ omcid/omci/quirk.c      |  4 +++
+ omcid/omci/quirk.h      |  4 +++
+ omcid/test/test_core.c  |  2 ++
+ omcid/test/test_model.c | 67 +++++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 133 insertions(+)
+
+diff --git a/omcid/README.md b/omcid/README.md
+index 2bfe5c0..a3ee383 100644
+--- a/omcid/README.md
++++ b/omcid/README.md
+@@ -101,6 +101,7 @@ generator wraps it in the matching `#ifdef`.
+ | `settle-alarms` | `ADTRAN` | waits for Get All Alarms at the end of a provisioning |
+ | `set2default` | `DASAN` | honors the factory reset escape |
+ | `iphost-vlan1-drop` | `HUAWEI` | drops the default VLAN 1 rule on an IP host |
++| `veip-tagged-pass` | `HUAWEI` | passes the tagged frames of a VEIP whose ME 171 holds nothing but discards for them |
+ | `turbo-download` | `NOKIA` | negotiates the download section size |
+ | `images-both-valid` | `NOKIA` | reports the second image slot valid |
+ | `handshake-avc` | `NOKIA` | sends the periodic AVC on ME 65296 |
+@@ -204,6 +205,14 @@ that to every ONU as a default and do not mean it. The row is dropped only
+ when the OLT has identified itself as `HWTC`, so the same rule from another
+ OLT is applied as written.
+ 
++The third departure is about the router of the ONU. Movistar in Argentina runs
++an OLT that turns the default rules of ME 171 for one tag and for two tags into
++discards, on each Ethernet UNI and on the VEIP. A UNI also gets a rule for each
++VLAN of the service, but the VEIP gets none, and the VLAN filters on the ANI
++side pass tagged frames only. Taken as written, no frame of the router can
++leave. The operation of the VEIP is left out when it holds such discards and
++nothing else, for an OLT that identified itself as `HWTC`.
++
+ `OLT_QUIRK_FIBERHOME` numbers a PPTP Ethernet UNI instance by the bare port
+ rather than by `slot << 8 | port` as ITU-T G.988 clause 9.5.1 does, which is
+ what the Fiberhome AN5516-01 expects. No source we have gives Fiberhome's OLT-G
+diff --git a/omcid/model/model.c b/omcid/model/model.c
+index 5f49a25..cac946a 100644
+--- a/omcid/model/model.c
++++ b/omcid/model/model.c
+@@ -2795,6 +2795,50 @@ static void vlan_slot_collect(struct mib *mib, struct desired *desired,
+ 	vlan_collect(mib, inst, vlan, iphost);
+ }
+ 
++/**
++ * huawei_veip_discards_tags - whether a VEIP discards every tagged frame
++ * @evtocd: the extended VLAN tagging operation of the VEIP
++ *
++ * Huawei's OLT turns the default rules for one tag and for two tags of the
++ * VEIP into discards, as it does on each Ethernet UNI. A UNI also gets one
++ * rule for each VLAN of the service, the VEIP gets none. The bridge ports on
++ * the ANI side take tagged frames only, so the router of the ONU could not
++ * send a frame at all; the OLT does not mean it.
++ *
++ * Return: true when the table holds such a discard, no rule of the OLT and
++ * no other treatment of a default rule.
++ */
++static bool huawei_veip_discards_tags(struct mib_inst *evtocd)
++{
++	struct model_vlan_rule rule;
++	bool discards = false;
++	struct mib_row *row;
++
++	if (mib_attr_uint(evtocd, EVTOCD_ENHANCED_MODE) ||
++	    mib_attr_uint(evtocd, 5) != EVTOCD_DS_INVERSE)
++		return false;
++
++	list_for_each_entry(row, &evtocd->rows[EVTOCD_ATTR_ROWS - 1], list) {
++		if (row->len < EVTOCD_ROW_SIZE)
++			continue;
++		switch (omci_evtocd_row_default(row->data)) {
++		case EVTOCD_ROW_DEFAULT_PASS:
++			continue;
++		case EVTOCD_ROW_RULE:
++			return false;
++		case EVTOCD_ROW_DEFAULT:
++			break;
++		}
++		model_vlan_rule_decode(row->data, &rule);
++		if (rule.f_inner_prio == EVTOCD_PRIO_NONE ||
++		    rule.t_remove != EVTOCD_REMOVE_DISCARD)
++			return false;
++		discards = true;
++	}
++
++	return discards;
++}
++
+ /**
+  * vlans_collect - every extended VLAN tagging operation of the MIB
+  * @mib: the MIB
+@@ -2825,6 +2869,9 @@ static void vlans_collect(struct mib *mib, struct desired *desired)
+ 		pointer = mib_attr_uint(inst, 7);
+ 		switch (type) {
+ 		case EVTOCD_ASSOC_VEIP:
++			if (huawei_veip_discards_tags(inst) &&
++			    quirk(mib, QUIRK_VEIP_TAGGED_PASS))
++				continue;
+ 			vlan_slot_collect(mib, desired, inst,
+ 					  &desired->uni_vlan, false);
+ 			continue;
+diff --git a/omcid/omci/quirk.c b/omcid/omci/quirk.c
+index 1693ff4..ca2ab28 100644
+--- a/omcid/omci/quirk.c
++++ b/omcid/omci/quirk.c
+@@ -65,6 +65,10 @@ static const struct quirk_def quirk_defs[QUIRK_COUNT] = {
+ 		.name = "iphost-vlan1-drop",
+ 		.vendor = { { OLT_VENDOR_HWTC, QUIRK_ON_HUAWEI } },
+ 	},
++	[QUIRK_VEIP_TAGGED_PASS] = {
++		.name = "veip-tagged-pass",
++		.vendor = { { OLT_VENDOR_HWTC, QUIRK_ON_HUAWEI } },
++	},
+ 	[QUIRK_TURBO_DOWNLOAD] = {
+ 		.name = "turbo-download",
+ 		.vendor = { { OLT_VENDOR_ALCL, QUIRK_ON_NOKIA } },
+diff --git a/omcid/omci/quirk.h b/omcid/omci/quirk.h
+index cc409e4..7fe7aca 100644
+--- a/omcid/omci/quirk.h
++++ b/omcid/omci/quirk.h
+@@ -89,6 +89,8 @@ struct mib;
+  * @QUIRK_SET2DEFAULT: Dasan; honor the factory reset escape
+  * @QUIRK_IPHOST_VLAN1_DROP: Huawei; drop the default VLAN 1 rule on an IP
+  *			     host
++ * @QUIRK_VEIP_TAGGED_PASS: Huawei; pass the tagged frames of a VEIP whose
++ *			    ME 171 holds nothing but discards for them
+  * @QUIRK_TURBO_DOWNLOAD: Nokia; negotiate the download section size
+  * @QUIRK_IMAGES_BOTH_VALID: Nokia; report the second image slot valid
+  * @QUIRK_HANDSHAKE_AVC: Nokia; send the periodic AVC on ME 65296
+@@ -116,6 +118,7 @@ enum quirk {
+ 	QUIRK_SETTLE_ALARMS,
+ 	QUIRK_SET2DEFAULT,
+ 	QUIRK_IPHOST_VLAN1_DROP,
++	QUIRK_VEIP_TAGGED_PASS,
+ 	QUIRK_TURBO_DOWNLOAD,
+ 	QUIRK_IMAGES_BOTH_VALID,
+ 	QUIRK_HANDSHAKE_AVC,
+@@ -167,6 +170,7 @@ static inline bool quirk_built(enum quirk departure)
+ 	case QUIRK_SET2DEFAULT:
+ 		return QUIRK_BUILT(DASAN);
+ 	case QUIRK_IPHOST_VLAN1_DROP:
++	case QUIRK_VEIP_TAGGED_PASS:
+ 		return QUIRK_BUILT(HUAWEI);
+ 	case QUIRK_TURBO_DOWNLOAD:
+ 	case QUIRK_IMAGES_BOTH_VALID:
+diff --git a/omcid/test/test_core.c b/omcid/test/test_core.c
+index a423cc6..9155b3b 100644
+--- a/omcid/test/test_core.c
++++ b/omcid/test/test_core.c
+@@ -162,6 +162,8 @@ static const struct quirk_expect quirk_switches[] = {
+ 	{ QUIRK_SET2DEFAULT, "ADTN", false },
+ 	{ QUIRK_IPHOST_VLAN1_DROP, "HWTC", QUIRK_ON_HUAWEI },
+ 	{ QUIRK_IPHOST_VLAN1_DROP, "ADTN", false },
++	{ QUIRK_VEIP_TAGGED_PASS, "HWTC", QUIRK_ON_HUAWEI },
++	{ QUIRK_VEIP_TAGGED_PASS, "ADTN", false },
+ 	{ QUIRK_TURBO_DOWNLOAD, "ALCL", QUIRK_ON_NOKIA },
+ 	{ QUIRK_TURBO_DOWNLOAD, "ADTN", false },
+ 	{ QUIRK_IMAGES_BOTH_VALID, "ALCL", QUIRK_ON_NOKIA },
+diff --git a/omcid/test/test_model.c b/omcid/test/test_model.c
+index bf2798a..e0c507f 100644
+--- a/omcid/test/test_model.c
++++ b/omcid/test/test_model.c
+@@ -3916,6 +3916,71 @@ static void test_quirk_iphost_vlan1(void)
+ 	quirk_force(QUIRK_IPHOST_VLAN1_DROP, QUIRK_AS_BUILT);
+ }
+ 
++/**
++ * veip_present - whether the VEIP keeps its tagging operation
++ * @vendor: the vendor id of the OLT, or NULL
++ * @rows: the rows that follow the default rules
++ * @n_rows: the number of rows
++ * @ds_mode: the downstream mode
++ *
++ * Return: true when the model keeps the operation.
++ */
++static bool veip_present(const char *vendor,
++			 const uint8_t (*rows)[EVTOCD_ROW_SIZE],
++			 unsigned int n_rows, uint8_t ds_mode)
++{
++	struct mib_inst *evtocd = t_veip_evtocd(ds_mode);
++	const struct me_attr *table = me_class_attr(evtocd->cls,
++						    EVTOCD_ATTR_ROWS);
++	struct desired des;
++	unsigned int i;
++	bool present;
++
++	omci_table_defaults(evtocd);
++	for (i = 0; i < n_rows; i++)
++		omci_table_row_set(evtocd, table, rows[i]);
++	olt_vendor_fill(vendor);
++	model_build(fx_mib, &fx_cfg, OMCI_TC_LAYER_G987, &des);
++	present = des.uni_vlan.present;
++	mib_clear(fx_mib);
++
++	return present;
++}
++
++/**
++ * test_quirk_veip_tagged - an OLT that discards every tagged frame of a VEIP
++ *
++ * The rows are those of the Huawei OLT of Movistar in Argentina: the two
++ * discards it writes on the VEIP, then the rule for VLAN 10 that only the
++ * Ethernet UNIs get. With QUIRK_VEIP_TAGGED_PASS the model leaves the
++ * operation out under a Huawei OLT, but only when the discards are alone.
++ */
++static void test_quirk_veip_tagged(void)
++{
++	static const uint8_t rows[][EVTOCD_ROW_SIZE] = {
++		{ 0xf8, 0, 0, 0, 0xe8, 0, 0, 0, 0xc0, 0x0f, 0, 0, 0, 0x0f, 0, 0 },
++		{ 0xe8, 0, 0, 0, 0xe8, 0, 0, 0, 0xc0, 0x0f, 0, 0, 0, 0x0f, 0, 0 },
++		{ 0xf8, 0, 0, 0, 0x80, 0x05, 0, 0, 0x40, 0x0f, 0, 0, 0, 0x08, 0,
++		  0x50 },
++	};
++	static const uint8_t untagged[][EVTOCD_ROW_SIZE] = {
++		{ 0xf8, 0, 0, 0, 0xf8, 0, 0, 0, 0xc0, 0x0f, 0, 0, 0, 0x0f, 0, 0 },
++	};
++
++	quirk_force(QUIRK_VEIP_TAGGED_PASS, QUIRK_FORCE_ON);
++	CHECK(!veip_present("HWTC", rows, 2, EVTOCD_DS_INVERSE));
++	CHECK(veip_present("HWTC", rows, 3, EVTOCD_DS_INVERSE));
++	CHECK(veip_present("HWTC", rows, 0, EVTOCD_DS_INVERSE));
++	CHECK(veip_present("HWTC", untagged, 1, EVTOCD_DS_INVERSE));
++	CHECK(veip_present("HWTC", rows, 2, EVTOCD_DS_DISCARD));
++	CHECK(veip_present("ADTN", rows, 2, EVTOCD_DS_INVERSE));
++	CHECK(veip_present(NULL, rows, 2, EVTOCD_DS_INVERSE));
++
++	quirk_force(QUIRK_VEIP_TAGGED_PASS, QUIRK_FORCE_OFF);
++	CHECK(veip_present("HWTC", rows, 2, EVTOCD_DS_INVERSE));
++	quirk_force(QUIRK_VEIP_TAGGED_PASS, QUIRK_AS_BUILT);
++}
++
+ /**
+  * uni_vlan_present - whether the UNI keeps its tagging operation
+  * @vendor: the vendor id of the OLT, or NULL
+@@ -4095,6 +4160,8 @@ static void test_quirks(void)
+ {
+ 	if (quirk_built(QUIRK_IPHOST_VLAN1_DROP))
+ 		test_quirk_iphost_vlan1();
++	if (quirk_built(QUIRK_VEIP_TAGGED_PASS))
++		test_quirk_veip_tagged();
+ 	if (quirk_built(QUIRK_EVTOCD_INPUT_TPID))
+ 		test_quirk_input_tpid();
+ 	if (quirk_built(QUIRK_IGMP_VERSION_KEPT))
+-- 
+2.47.3
+
